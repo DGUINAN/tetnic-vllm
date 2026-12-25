@@ -13,7 +13,7 @@ Details, measurements and all settings are in **[TETNIC.md](TETNIC.md)**.
 
 This repository is the source code. Ready-made packages for the most common cards are coming, so that nobody has to compile.
 
-[How we work](#how-we-work) · [What you need](#what-you-need) · [Build](#build) · [Run it alone](#run-it-alone) · [Run it with a tetnic](#run-it-with-a-tetnic) · [If something goes wrong](#if-something-goes-wrong) · [Our notes](#our-notes-come-as-memories) · [New models and hardware](#bring-new-models-and-hardware) · [Credits](#credits)
+[How we work](#how-we-work) · [What you need](#what-you-need) · [Build](#build) · [Run it alone](#run-it-alone) · [Run it with a tetnic](#run-it-with-a-tetnic) · [If something goes wrong](#if-something-goes-wrong) · [Guides](#guides-and-notes-for-your-ai) · [New models and hardware](#bring-new-models-and-hardware) · [Credits](#credits)
 
 ## How we work
 
@@ -134,17 +134,13 @@ Side by side it looks like this:
 
 Something else? Ask in the [Discussions](https://github.com/DGUINAN/tetnic-vllm/discussions), or open an [issue](https://github.com/DGUINAN/tetnic-vllm/issues) when something is broken. For a security problem, use "Report a vulnerability" under Security instead.
 
-## Our notes come as memories
+## Guides, and notes for your AI
 
 Getting a model to run well on a certain card takes many tries: which settings work, what is slow, what breaks, and why. We write this down while we work.
 
-We will publish these notes as **memories**: short texts that an AI can read. A model that lives in a tetnic can look up what we learned about a model or a card, and help you set it up. You can read them too. They will cover:
+**The [guides](docs/tetnic/guides/README.md)** show complete setups we have run, with the start command and the speeds we measured. They also help you with a card or a model that is new to us.
 
-- models we got running, with the settings we use
-- cards and computers we tried, with the speeds we measured
-- what did not work, so that you don't have to try it again
-
-The first ones will come with tetnic.
+Later we will publish these notes as **memories** too: short texts that an AI can read. A model that lives in a tetnic can then look up what we learned, and help you set it up.
 
 ## Bring new models and hardware
 
@@ -157,9 +153,9 @@ We only have a few kinds of cards here. You may have others, and we would love t
 | Report something broken | [Issues](https://github.com/DGUINAN/tetnic-vllm/issues) |
 | Add support or a fix yourself | [Pull requests](https://github.com/DGUINAN/tetnic-vllm/pulls). For something bigger, talk to us first in the Discussions |
 
-When you share a result, these details help everybody: the model, the card and its memory, the processor, the exact start command, and the speed you measured. Results that went wrong are welcome too.
+[Share your setup](docs/tetnic/guides/share-your-setup.md) has a form to copy. Results that went wrong are welcome too.
 
-Good results can become part of the memories, with your name if you like.
+Good results become a guide here, with your name if you like.
 
 ## Licence
 
