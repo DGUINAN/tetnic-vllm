@@ -92,14 +92,30 @@ Find the full list of supported models [here](https://docs.vllm.ai/en/latest/mod
 
 ## Getting Started
 
-Install vLLM with [`uv`](https://docs.astral.sh/uv/) (recommended) or `pip`:
+This is tetnic-vllm, and it is built from source. (`uv pip install vllm` gives you the original vLLM, without our changes.)
+
+You need Linux, an NVIDIA card with its driver, the [CUDA toolkit](https://developer.nvidia.com/cuda-downloads) 13.0, [uv](https://docs.astral.sh/uv/), [Rust](https://rustup.rs), and from your distribution: `git g++ cmake pkg-config libnuma-dev protobuf-compiler`. On Ubuntu 24.04 these are the right versions.
 
 ```bash
-uv pip install vllm
-vllm download-kernels  # precompiled kernels for faster startup
+git clone https://github.com/DGUINAN/tetnic-vllm
+cd tetnic-vllm
+uv venv --python 3.13 && source .venv/bin/activate
+uv pip install -r requirements/build/cuda.txt nanobind
+uv pip install -r requirements/cuda.txt
+export CUDA_HOME=/usr/local/cuda PATH=/usr/local/cuda/bin:$PATH
+export VLLM_TARGET_DEVICE=cuda SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0+tetnic
+export TORCH_CUDA_ARCH_LIST=8.6    # your card: 7.5 = RTX 20, 8.6 = RTX 30, 8.9 = RTX 40, 12.0 = RTX 50
+export MAX_JOBS=5 NVCC_THREADS=2   # about 3 GB of memory for each job; use fewer if yours runs short
+uv pip install -e . --no-build-isolation --no-deps
+python csrc/kv_core/setup_kv_core.py build_ext --inplace
+vllm serve <a model from Hugging Face>
 ```
 
-Or [build from source](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/index.html#build-wheel-from-source) for development.
+The build takes an hour or more, because every kernel is compiled for your card. Ready-made packages for the most common cards are coming, so that nobody has to compile.
+
+A V100 needs a CUDA 12 toolkit and a build for `7.0` alone, because CUDA 13 no longer supports that card. It gets a package of its own.
+
+What we add to vLLM is in [TETNIC.md](TETNIC.md).
 
 Visit our [documentation](https://docs.vllm.ai/en/latest/) to learn more.
 
