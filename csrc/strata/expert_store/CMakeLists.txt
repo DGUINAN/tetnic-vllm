@@ -1,0 +1,27 @@
+# Expert store: expert source (file/direct I/O), GPU slot cache, VMM-backed slots, peer/remote experts.
+# Adapted from Strata's strata_engine block (MIT); see TETNIC.md. The placement POLICY lives in expert_cache.cpp and is the part we replace first.
+set(_s ${CMAKE_CURRENT_SOURCE_DIR}/src)
+add_library(strata_expert_store STATIC ${_s}/expert_source.cpp ${_s}/remote_experts.cpp ${_s}/remote_expert_opt.cu
+            ${_s}/expert_cache.cpp ${_s}/peer_experts.cpp ${_s}/vmm.cpp)
+target_include_directories(strata_expert_store PUBLIC ${STRATA_ROOT}/include ${CUDAToolkit_INCLUDE_DIRS})
+target_link_libraries(strata_expert_store PUBLIC strata_kernels strata_runtime strata_formats CUDA::cudart CUDA::cuda_driver strata_warnings)
+if(TARGET strata_cpu_experts)
+  target_link_libraries(strata_expert_store PUBLIC strata_cpu_experts)
+endif()
+if(STRATA_BUILD_TESTS)
+  file(GLOB _t CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/*_test.cpp)
+  foreach(_f IN LISTS _t)
+    get_filename_component(_n ${_f} NAME_WE)
+    if(_n STREQUAL "native_dense_ple_key_test")
+      continue()   # needs reference/native_dense.cpp (the layer composition), which is read-only reference for now
+    endif()
+    add_executable(${_n} ${_f})
+    target_include_directories(${_n} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/core)
+    target_link_libraries(${_n} PRIVATE strata_expert_store)
+    set(_args "")
+    if(_n STREQUAL "expert_layout_test")
+      set(_args ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/native_experts)
+    endif()
+    add_test(NAME ${_n} COMMAND ${_n} ${_args})
+  endforeach()
+endif()

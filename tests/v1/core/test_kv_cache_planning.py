@@ -925,6 +925,7 @@ def test_sparse_mla_preserves_physical_row_addressing(with_draft, indexer_alignm
     assert torch.all(rows[stride_rows] == 7)
 
 
+@pytest.mark.usefixtures("upstream_pools_mode")
 def test_can_share_block_table_keys_on_manager_policy():
     spec = new_kv_cache_spec()
     assert can_share_block_table(
@@ -947,6 +948,7 @@ def test_can_share_block_table_keys_on_manager_policy():
     )
 
 
+@pytest.mark.usefixtures("upstream_pools_mode")
 def test_layers_group_by_manager_policy_not_layout():
     vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=16))
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
@@ -1035,6 +1037,7 @@ def test_estimate_max_model_len(model_id, max_model_len, want_estimated_max_len)
     assert estimated_max_len == want_estimated_max_len
 
 
+@pytest.mark.usefixtures("upstream_pools_mode")
 def test_get_kv_cache_config_one_worker():
     # pass max_model_len to pass _check_enough_kv_cache_memory
     model_config = ModelConfig(max_model_len=16)
@@ -1435,6 +1438,7 @@ def test_get_kv_cache_configs_attention_free():
     ]
 
 
+@pytest.mark.usefixtures("upstream_pools_mode")
 def test_packed_groups_glm5_like_hybrid():
     vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=8192))
     vllm_config.cache_config.kv_cache_layout = "BLHNC"
@@ -1530,6 +1534,7 @@ def new_indexer_mla_layer(block_size=16):
     )
 
 
+@pytest.mark.usefixtures("upstream_pools_mode")
 def test_mixed_page_size_groups_use_spec_compatibility():
     specs = {}
     for i in range(3):
@@ -1725,6 +1730,7 @@ def test_full_attention_draft_only_bucket_still_sets_the_group_size():
 
 
 @pytest.mark.parametrize("draft_dcp_sharded", [True, False])
+@pytest.mark.usefixtures("upstream_pools_mode")
 def test_windowed_dspark_draft_keeps_its_dcp_layout(draft_dcp_sharded):
     """A windowed DSpark draft next to a sparse MLA target gets its own group,
     replicated when the draft runs at DCP=1."""
@@ -1767,6 +1773,7 @@ def test_windowed_dspark_draft_keeps_its_dcp_layout(draft_dcp_sharded):
     ],
     ids=["swa", "swa_mla"],
 )
+@pytest.mark.usefixtures("upstream_pools_mode")
 def test_mla_with_incompatible_swa_uses_one_full_allocation_group(caplog_vllm, draft):
     # Sparse MLA pages cannot be padded safely. Keeping the draft's attention
     # compute sliding-window while promoting only its allocation semantics lets
@@ -1793,6 +1800,7 @@ def test_mla_with_incompatible_swa_uses_one_full_allocation_group(caplog_vllm, d
     assert "attention compute is unchanged" in caplog_vllm.text
 
 
+@pytest.mark.usefixtures("upstream_pools_mode")
 def test_hidden_states_with_tp_scales_page_size():
     """When TP shrinks KV pages below the hidden-state per-token cost,
     get_kv_cache_groups must scale up target block sizes so that the
@@ -2007,6 +2015,7 @@ def test_unify_kv_cache_page_size_uses_padding_for_non_divisible_sizes():
     assert unified_draft_spec.page_size_bytes == target_spec.page_size_bytes
 
 
+@pytest.mark.usefixtures("upstream_pools_mode")
 def test_unify_hybrid_kv_cache_specs():
     # 1. has_full_attention and has_sliding_window
     before_spec_1 = new_kv_cache_layer(block_size=64)
@@ -2439,6 +2448,53 @@ def test_dflash_drafter_sliding_window_layers_back_only_their_tail(
     assert params.num_lookahead_tokens == num_lookahead_tokens
 
 
+def test_dflash_windowed_draft_attention_is_marked_draft():
+    """A DFlash draft sliding-window layer carries non_causal_multi_token_decode
+    (DFlash2 drafters are windowed). The 12-15 merge set it only on full
+    attention, so Marvin's 5 draft layers sized the groups (25% padding on the
+    16 full-attention layers) and the 262k start ran out of KV memory."""
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.v1.attention.backends.cpu_attn import CPUAttentionBackend
+
+    config = VllmConfig(model_config=ModelConfig(max_model_len=1024))
+    config.cache_config.kv_cache_layout = "BLHNC"
+    with set_current_vllm_config(config):
+        layers = [
+            Attention(
+                num_heads=1,
+                head_size=64,
+                scale=0.125,
+                cache_config=config.cache_config,
+                per_layer_sliding_window=64,
+                prefix=prefix,
+                attn_backend=CPUAttentionBackend,
+            )
+            for prefix in ("layers.1", "draft.0")
+        ]
+        layers[1].is_dflash_draft_attn = True
+        target, draft = (layer.get_kv_cache_config(config) for layer in layers)
+    assert target is not None and draft is not None
+    assert not target.spec.non_causal_multi_token_decode
+    assert draft.spec.non_causal_multi_token_decode
+
+
+def test_marked_windowed_draft_bucket_does_not_pad_the_target():
+    """Marvin shape: 16 full-attention target layers + 5 DFlash draft
+    sliding-window layers marked by their spec only (no is_draft tag). The
+    draft stays one group of 5; the target is not split or padded to 5."""
+    spec = new_kv_cache_spec()
+    specs = {f"target.{i}.attn": full_layer(spec) for i in range(16)}
+    for i in range(5):
+        specs[f"draft.{i}.attn"] = sliding_window_layer(
+            replace(spec, non_causal_multi_token_decode=True), 128
+        )
+
+    groups = get_kv_cache_groups(_grouping_config(), specs)
+
+    assert sorted(len(g.layer_names) for g in groups) == [5, 16]
+
+
 _GQA_SPEC = AttentionSpec(
     block_size=16, num_kv_heads=8, head_size=64, dtype=torch.float32
 )
@@ -2481,6 +2537,7 @@ _GQA_SWA_LAYER = sliding_window_layer(_GQA_SPEC, sliding_window=128)
         ),
     ],
 )
+@pytest.mark.usefixtures("upstream_pools_mode")
 def test_kv_tp_replicas(monkeypatch, specs, expected):
     """Resolved per layer before scheduler flattening hides mixed groups."""
     from vllm.config import ParallelConfig
@@ -2668,3 +2725,245 @@ def test_finalize_extensible_kv_cache_auto_max_model_len_no_room():
     measured = [CompilationTimes(0.0, 0.0, num_kv_blocks=1)]
     with pytest.raises(ValueError, match="gpu_memory_utilization"):
         kv_cache_planning.finalize_extensible_kv_cache(vllm_config, config, measured)
+
+
+def test_shrink_kv_cache_configs_leaves_host_resident_tensors():
+    """HiSparse's host pool is sized by its own block count, not the device
+    pool's, so the measured shrink leaves host-resident tensors as is."""
+    spec = new_kv_cache_spec()
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(max_model_len=spec.block_size * 4)
+    )
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    groups = [new_kv_cache_group(["layer.0", "layer.1"], spec)]
+    config = kv_cache_planning.get_kv_cache_config_from_groups(
+        vllm_config, groups, num_blocks=16
+    )
+    host_tensor = KVCacheTensor(
+        size=16 * 3000,
+        layers=["host.0"],
+        layer_stride=16 * 3000,
+        block_stride=3000,
+        host_resident=True,
+    )
+    config.kv_cache_tensors.insert(0, host_tensor)
+
+    kv_cache_planning.shrink_kv_cache_configs(vllm_config, [config], 10)
+    assert config.num_blocks == 10
+    assert config.kv_cache_tensors[0] == host_tensor
+    assert config.kv_cache_tensors[1].size == 2 * spec.page_size_bytes * 10
+
+
+
+# ── P2: VLLM_TETNIC_KV_POOLS knob A/B tests (planning layer) ─────────
+#
+# The knob (`_pools_forced_upstream`) is read at call time from
+# ``os.environ`` (NOT envs.py), so each test flips it with monkeypatch.
+# Two groups with DISTINCT native page classes are the minimum signal:
+# one group (or an unresolved layout) makes the slab gate dead in BOTH
+# modes, so an A/B comparison would compare the same number twice.
+
+from unittest.mock import MagicMock as _KnobMock
+
+
+def _knob_cfg(max_model_len: int = 512) -> "_KnobMock":
+    """A config whose resolved layout is NON-block-outermost (so the slab
+    gate can fire) and a real int max_model_len (so
+    ``max_allocated_blocks_per_request`` -> ``cdiv(max_model_len, bs)`` is a
+    clean int, not a MagicMock)."""
+    cfg = _KnobMock()
+    layout = _KnobMock()
+    layout.is_block_outermost = False
+    cfg.cache_config.get_resolved_kv_cache_layout.return_value = layout
+    cfg.model_config.max_model_len = max_model_len
+    # Real int: `max_allocated_blocks_per_request` compares it with `> 1`.
+    cfg.parallel_config.decode_context_parallel_size = 1
+    return cfg
+
+
+def _two_page_class_groups():
+    """g1: fp32 FA head_size=64 -> page 8192. g2: head_size=32 -> page 4096.
+    Distinct native page bytes -> two independent slabs."""
+    g1 = new_kv_cache_group(["l1"], new_kv_cache_spec(head_size=64))
+    g2 = new_kv_cache_group(["l2"], new_kv_cache_spec(head_size=32))
+    return g1, g2
+
+
+@pytest.fixture
+def upstream_pools_mode(monkeypatch):
+    """Run a test that encodes upstream's grouping rule in upstream mode.
+
+    Upstream lets layers with different page sizes share a block table; the
+    default ``ours`` mode sends them to separate page-class pools, which
+    ``TestPoolsKnobGrouping`` pins."""
+    monkeypatch.setenv("VLLM_TETNIC_KV_POOLS", "upstream")
+
+
+class TestPoolsKnob:
+    """`_pool_bytes_per_block` under the VLLM_TETNIC_KV_POOLS knob A/B."""
+
+    def test_knob_default_ours_pool_bytes(self, monkeypatch):
+        monkeypatch.delenv("VLLM_TETNIC_KV_POOLS", raising=False)
+        cfg = _knob_cfg()
+        g1, g2 = _two_page_class_groups()
+        ours = kv_cache_planning._pool_bytes_per_block(cfg, [g1, g2])
+        native_g1 = kv_cache_planning._group_native_bytes(g1)
+        native_g2 = kv_cache_planning._group_native_bytes(g2)
+        max_page = max(g1.page_size_bytes, g2.page_size_bytes)
+        # independent slabs: one id costs the sum of the class pages
+        assert ours == native_g1 + native_g2
+        assert isinstance(ours, int)
+        assert ours > max_page
+
+    def test_knob_env_upstream_pool_bytes(self, monkeypatch):
+        monkeypatch.setenv("VLLM_TETNIC_KV_POOLS", "upstream")
+        cfg = _knob_cfg()
+        g1, g2 = _two_page_class_groups()
+        up = kv_cache_planning._pool_bytes_per_block(cfg, [g1, g2])
+        # parity-true collapse: overlay max of the per-group stride sums
+        expected = max(
+            sum(kv_cache_planning._get_layer_block_stride(s) for s in g.kv_cache_specs.values())
+            for g in (g1, g2)
+        )
+        assert up == expected
+
+    def test_knob_env_ours_explicit_pool_bytes(self, monkeypatch):
+        monkeypatch.setenv("VLLM_TETNIC_KV_POOLS", "ours")
+        cfg = _knob_cfg()
+        g1, g2 = _two_page_class_groups()
+        ours = kv_cache_planning._pool_bytes_per_block(cfg, [g1, g2])
+        expected = (
+            kv_cache_planning._group_native_bytes(g1)
+            + kv_cache_planning._group_native_bytes(g2)
+        )
+        assert ours == expected
+        assert ours > max(g1.page_size_bytes, g2.page_size_bytes)
+
+    def test_knob_invalid_defaults_to_ours_with_warning(self, monkeypatch, caplog_vllm):
+        monkeypatch.setenv("VLLM_TETNIC_KV_POOLS", "bogus-value")
+        cfg = _knob_cfg()
+        g1, g2 = _two_page_class_groups()
+        ours = kv_cache_planning._pool_bytes_per_block(cfg, [g1, g2])
+        # invalid value -> warned, defaulted to 'ours' (slab path)
+        assert ours == (
+            kv_cache_planning._group_native_bytes(g1)
+            + kv_cache_planning._group_native_bytes(g2)
+        )
+        assert "VLLM_TETNIC_KV_POOLS" in caplog_vllm.text
+
+    def test_pool_bytes_slab_strictly_exceeds_upstream(self, monkeypatch):
+        # The A/B signal: with two distinct page classes the slab sum must be
+        # strictly larger than the overlay max, so the two modes are not
+        # silently identical.
+        cfg_ours = _knob_cfg()
+        g1, g2 = _two_page_class_groups()
+        monkeypatch.delenv("VLLM_TETNIC_KV_POOLS", raising=False)
+        ours = kv_cache_planning._pool_bytes_per_block(cfg_ours, [g1, g2])
+        monkeypatch.setenv("VLLM_TETNIC_KV_POOLS", "upstream")
+        up = kv_cache_planning._pool_bytes_per_block(_knob_cfg(), [g1, g2])
+        assert ours > up > 0
+
+
+class TestPoolsKnobMaxMemory:
+    """`_max_memory_usage_bytes_from_groups` under the knob A/B."""
+
+    def _builder(self):
+        return kv_cache_planning.DefaultKVCacheConfigBuilder()
+
+    def test_max_memory_ours_slab_sum(self, monkeypatch):
+        monkeypatch.delenv("VLLM_TETNIC_KV_POOLS", raising=False)
+        cfg = _knob_cfg()
+        g1, g2 = _two_page_class_groups()
+        groups = [g1, g2]
+        got = kv_cache_planning._max_memory_usage_bytes_from_groups(
+            self._builder(), cfg, groups
+        )
+        expected = sum(
+            kv_cache_planning._group_needed_pages(cfg, g)
+            * kv_cache_planning._group_native_bytes(g)
+            for g in groups
+        )
+        assert got == expected
+        assert got > 0
+
+    def test_max_memory_upstream_pool_times_blocks(self, monkeypatch):
+        # Upstream path calls `_pool_bytes_per_block_from_builder`, whose
+        # one-block probe needs a real tensor layout (fragile with a mock
+        # config). Stub it to a known int and assert the product contract.
+        monkeypatch.setenv("VLLM_TETNIC_KV_POOLS", "upstream")
+        monkeypatch.setattr(
+            kv_cache_planning,
+            "_pool_bytes_per_block_from_builder",
+            lambda *a, **k: 1000,
+        )
+        cfg = _knob_cfg()
+        g1, g2 = _two_page_class_groups()
+        groups = [g1, g2]
+        got = kv_cache_planning._max_memory_usage_bytes_from_groups(
+            self._builder(), cfg, groups
+        )
+        total_blocks = sum(g.max_allocated_blocks_per_request(cfg) for g in groups)
+        assert got == 1000 * total_blocks
+        assert got > 0
+
+
+class TestPoolsKnobGrouping:
+    """Item 4: the knob on block-table grouping, default mode pinned.
+
+    Two full-attention layers with different native page sizes give
+    ``can_share_block_table`` False and land in two groups under the
+    default ``ours`` mode; the same two layers give True and one group
+    when the knob forces upstream. Equal page sizes share in both modes."""
+
+    @staticmethod
+    def _config():
+        config = VllmConfig(model_config=ModelConfig(max_model_len=16))
+        config.cache_config.kv_cache_layout = "LBNHC"
+        return config
+
+    def test_mixed_page_sizes_default_mode(self, monkeypatch):
+        monkeypatch.delenv("VLLM_TETNIC_KV_POOLS", raising=False)
+        spec_wide = new_kv_cache_spec(head_size=64)
+        spec_narrow = new_kv_cache_spec(head_size=32)
+        assert spec_wide.page_size_bytes != spec_narrow.page_size_bytes
+        assert not can_share_block_table(
+            {"a": full_layer(spec_wide), "b": full_layer(spec_narrow)}
+        )
+        groups = get_kv_cache_groups(
+            self._config(),
+            {"a": full_layer(spec_wide), "b": full_layer(spec_narrow)},
+        )
+        assert len(groups) == 2
+        assert sorted(tuple(g.layer_names) for g in groups) == [("a",), ("b",)]
+
+    def test_mixed_page_sizes_upstream_mode(self, monkeypatch):
+        monkeypatch.setenv("VLLM_TETNIC_KV_POOLS", "upstream")
+        spec_wide = new_kv_cache_spec(head_size=64)
+        spec_narrow = new_kv_cache_spec(head_size=32)
+        assert spec_wide.page_size_bytes != spec_narrow.page_size_bytes
+        assert can_share_block_table(
+            {"a": full_layer(spec_wide), "b": full_layer(spec_narrow)}
+        )
+        groups = get_kv_cache_groups(
+            self._config(),
+            {"a": full_layer(spec_wide), "b": full_layer(spec_narrow)},
+        )
+        assert len(groups) == 1
+        assert sorted(groups[0].layer_names) == ["a", "b"]
+
+    def test_equal_page_sizes_share_in_both_modes(self, monkeypatch):
+        for mode in (None, "upstream"):
+            monkeypatch.delenv("VLLM_TETNIC_KV_POOLS", raising=False)
+            if mode is not None:
+                monkeypatch.setenv("VLLM_TETNIC_KV_POOLS", mode)
+            spec_a = new_kv_cache_spec(head_size=64)
+            spec_b = new_kv_cache_spec(head_size=64)
+            assert spec_a.page_size_bytes == spec_b.page_size_bytes
+            assert can_share_block_table(
+                {"x": full_layer(spec_a), "y": full_layer(spec_b)}
+            )
+            groups = get_kv_cache_groups(
+                self._config(), {"x": full_layer(spec_a), "y": full_layer(spec_b)}
+            )
+            assert len(groups) == 1
+            assert sorted(groups[0].layer_names) == ["x", "y"]

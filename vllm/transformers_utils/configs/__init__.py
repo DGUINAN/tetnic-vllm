@@ -33,6 +33,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
     "DoryConfig": "vllm.transformers_utils.configs.dory",
     "Dots3NoteConfig": "vllm.transformers_utils.configs.dots3_note",
     "K3DSparkConfig": "vllm.transformers_utils.configs.k3_dspark",
+    "Spark2_5Config": "vllm.transformers_utils.configs.spark2_5",
     "DotsOCRConfig": "vllm.transformers_utils.configs.dotsocr",
     "EAGLEConfig": "vllm.transformers_utils.configs.eagle",
     "ErgoConfig": "vllm.models.ergo.configs",
@@ -102,6 +103,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
 
 __all__ = [
     "Alpamayo2EdgeConfig",
+    "Spark2_5Config",
     "Alpamayo2SuperConfig",
     "BagelConfig",
     "BailingMoeV3TextConfig",

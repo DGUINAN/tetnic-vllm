@@ -31,6 +31,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     MambaSpec,
 )
+from vllm.v1.core.sched.mamba_prefill import mamba_align_warmup_pages
 from vllm.v1.worker.gpu import warmup
 from vllm.v1.worker.gpu.warmup import (
     _reserved_block_count,
@@ -111,8 +112,11 @@ def _make_runner(
         model_config=SimpleNamespace(get_vocab_size=lambda: 64),
         model_state=SimpleNamespace(max_encoder_len=0),
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=2048),
-        kv_cache_config=KVCacheConfig(
-            num_blocks=1024, kv_cache_tensors=[], kv_cache_groups=kv_cache_groups
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=kv_cache_groups,
+            num_blocks=1024,
+            # tetnic: per-group warmup slabs read the per-layer pool size
+            num_blocks_for_layer=lambda layer_name: 1024,
         ),
         vllm_config=SimpleNamespace(
             num_lookahead_tokens=num_lookahead_tokens,
@@ -394,12 +398,17 @@ def test_warmup_reserves_mamba_speculative_blocks(enable_prefix_caching):
         # range and the speculative tail separately, so an implementation that
         # returned a flat `1 + num_speculative_blocks` would fail.
         if enable_prefix_caching:
-            # Prefix caching sizes from the uncapped main-model range.
+            # Prefix caching sizes from the uncapped main-model range (tetnic:
+            # live allocate_slots holds the physical cap, 1 live + spec scratch).
             lookahead, num_tokens = 0, num_computed + num_scheduled
+            expected = mamba_align_warmup_pages(
+                num_tokens, BLOCK_SIZE, NUM_SPEC_STEPS
+            )
         else:
             lookahead = NUM_SPEC_STEPS
             num_tokens = min(num_computed + num_scheduled + lookahead, MAX_MODEL_LEN)
-        assert num_blocks[1] == cdiv(num_tokens, BLOCK_SIZE) + NUM_SPEC_STEPS, (
+            expected = cdiv(num_tokens, BLOCK_SIZE) + NUM_SPEC_STEPS
+        assert num_blocks[1] == expected, (
             f"prefix_caching={enable_prefix_caching}: {num_blocks[1]} mamba "
             f"blocks for {num_computed}+{num_scheduled} tokens and {lookahead} "
             "lookahead"

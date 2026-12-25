@@ -515,7 +515,7 @@ class RejectionSampler:
             self.sampler.req_states.prefill_len.gpu,
         )
 
-        return SamplerOutput(
+        out = SamplerOutput(
             sampled_token_ids=sampled,
             logprobs_tensors=logprobs_tensors,
             num_nans=num_nans,
@@ -523,3 +523,16 @@ class RejectionSampler:
             num_rejected=num_rejected,
             sampling_mask_tensors=sampling_mask_tensors,
         )
+        if draft_logits is not None:
+            from vllm.v1.worker.gpu.spec_decode.dflash2.first_step_dump import (
+                dump_dflash_verify,
+            )
+
+            dump_dflash_verify(
+                logits=logits,
+                draft_sampled=draft_sampled,
+                sampled=sampled,
+                num_sampled=num_sampled,
+                num_rejected=num_rejected,
+            )
+        return out

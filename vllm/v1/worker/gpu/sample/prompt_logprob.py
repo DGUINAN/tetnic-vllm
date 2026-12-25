@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -30,16 +31,29 @@ class _TokenIdScores:
     scores: torch.Tensor | None = None  # [num_rows, num_ids], filled per chunk
 
 
+def prompt_logprobs_slice_rows(decode_logit_rows: int) -> int:
+    """Prompt positions per logits slice. Defaults to the decode sampler's
+    per-step logit rows (max_num_reqs x decode query length), a shape that
+    already runs, and fits, every step; ``VLLM_PROMPT_LOGPROBS_SLICE_ROWS``
+    overrides it."""
+    rows = int(os.environ.get("VLLM_PROMPT_LOGPROBS_SLICE_ROWS", "0"))
+    return rows if rows > 0 else max(1, decode_logit_rows)
+
+
 class PromptLogprobsWorker:
     def __init__(
         self,
         max_num_reqs: int,
         device: torch.device,
         logprobs_mode: LogprobsMode = "raw_logprobs",
+        slice_rows: int = 1024,
     ):
         self.max_num_reqs = max_num_reqs
         self.device = device
         self.logprobs_mode = logprobs_mode
+        # Prompt positions per logits slice (see
+        # ``compute_prompt_logprobs_with_chunking``).
+        self.slice_rows = slice_rows
 
         self.uses_prompt_logprobs = np.zeros(self.max_num_reqs, dtype=bool)
         self.num_prompt_logprobs = np.zeros(self.max_num_reqs, dtype=np.int32)
@@ -106,8 +120,10 @@ class PromptLogprobsWorker:
             lo = max(start, chunk_start)
             hi = min(chunk_end, prompt_len - 1)
             base = int(input_batch.query_start_loc_np[i]) - chunk_start
-            for a in range(lo, hi, CHUNK_SIZE):
-                b = min(a + CHUNK_SIZE, hi)
+            # Same row cap as compute_prompt_logprobs: the [rows, vocab]
+            # logits here are not in the startup memory profile (T20).
+            for a in range(lo, hi, self.slice_rows):
+                b = min(a + self.slice_rows, hi)
                 logits = logits_fn(hidden_states[base + a : base + b])
                 ids = req.token_ids[a - start : b - start]
                 req.scores[a - start : b - start] = (
@@ -174,6 +190,7 @@ class PromptLogprobsWorker:
                 logits_fn,
                 max_num_prompt_logprobs,
                 self.logprobs_mode,
+                chunk_size=self.slice_rows,
             )
         )
 
@@ -293,17 +310,22 @@ def compute_prompt_logprobs_with_chunking(
     logits_fn: Callable[[torch.Tensor], torch.Tensor],
     num_prompt_logprobs: int,
     logprobs_mode: LogprobsMode = "raw_logprobs",
+    chunk_size: int = 1024,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     # Since materializing the full prompt logits can take too much memory,
-    # we compute it in chunks.
+    # we compute it in chunks. Each chunk holds [chunk_size, vocab] logits
+    # (local, all-gathered, fp32 scores) that the startup memory profile does
+    # not see, so the caller keeps chunk_size at a row count the decode
+    # sampler already runs every step (T20).
+    assert chunk_size > 0
     num_tokens = prompt_token_ids.shape[0]
     token_ids: torch.Tensor | None = None
     scores: torch.Tensor | None = None
     ranks: torch.Tensor | None = None
     logits_mode = logprobs_mode in ("raw_logits", "processed_logits")
     prompt_token_ids = prompt_token_ids.to(torch.int64)
-    for start_idx in range(0, num_tokens, CHUNK_SIZE):
-        end_idx = start_idx + CHUNK_SIZE
+    for start_idx in range(0, num_tokens, chunk_size):
+        end_idx = start_idx + chunk_size
         # NOTE(woosuk): logits_fn can be slow because it involves all-gather.
         prompt_logits = logits_fn(prompt_hidden_states[start_idx:end_idx])
         vocab_size = prompt_logits.shape[-1]

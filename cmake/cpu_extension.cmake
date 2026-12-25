@@ -142,9 +142,18 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64" OR ENABLE_X86_ISA)
         CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 15)
         list(APPEND CXX_COMPILE_FLAGS "-fno-tree-pre")
     endif()
-    list(APPEND CXX_COMPILE_FLAGS "-mf16c")
-    list(APPEND CXX_COMPILE_FLAGS_AVX512 ${CXX_COMPILE_FLAGS})
-    list(APPEND CXX_COMPILE_FLAGS_AVX2 ${CXX_COMPILE_FLAGS})
+    # tetnic 2026-11-11: AVX-only hosts (Sandy Bridge, e.g. jeltz/forge CI) have no
+    # F16C/FMA/AVX2. The base _C is built for the host; give it -mf16c only when the
+    # host has F16C. The AVX2 / AVX512 variants always get it (their ISAs imply it).
+    find_isa(${CPUINFO} "f16c" X86_F16C_FOUND)
+    find_isa(${CPUINFO} "avx2" X86_AVX2_FOUND)
+    if (X86_F16C_FOUND OR CMAKE_CROSSCOMPILING)
+        list(APPEND CXX_COMPILE_FLAGS "-mf16c")
+    else()
+        message(STATUS "x86 host without F16C/AVX2: base _C uses the scalar vec_op path")
+    endif()
+    list(APPEND CXX_COMPILE_FLAGS_AVX512 ${CXX_COMPILE_FLAGS} "-mf16c")
+    list(APPEND CXX_COMPILE_FLAGS_AVX2 ${CXX_COMPILE_FLAGS} "-mf16c")
     list(APPEND CXX_COMPILE_FLAGS_AVX512
         "-mavx512f"
         "-mavx512vl"
@@ -446,8 +455,13 @@ if (ENABLE_X86_ISA OR (ASIMD_FOUND AND NOT APPLE_SILICON_FOUND) OR POWER9_FOUND 
         PRIVATE ${oneDNN_SOURCE_DIR}/src
     )
     target_link_libraries(dnnl_ext dnnl torch)
-    if (ENABLE_X86_ISA)
+    if (ENABLE_X86_ISA AND (X86_AVX2_FOUND OR CMAKE_CROSSCOMPILING))
         target_compile_options(dnnl_ext PRIVATE ${CXX_COMPILE_FLAGS_AVX2} -fPIC)
+    elseif (ENABLE_X86_ISA)
+        # tetnic 2026-11-11: dnnl_ext is linked into the base _C too; on an AVX-only
+        # host its AVX2-compiled static initializers raised SIGILL at import.
+        # oneDNN itself dispatches by CPU at runtime, so base flags cost nothing.
+        target_compile_options(dnnl_ext PRIVATE ${CXX_COMPILE_FLAGS} -fPIC)
     else()
         target_compile_options(dnnl_ext PRIVATE ${CXX_COMPILE_FLAGS} -fPIC)
     endif()
@@ -521,6 +535,7 @@ set(VLLM_EXT_SRC
     "csrc/cpu/cpu_isa.cpp"
     "csrc/cpu/sampling_kernels.cpp"
     "csrc/cpu/fp8_quant.cpp"
+    "csrc/cpu/gguf_cpu.cpp"
     "csrc/cpu/torch_bindings.cpp")
 
 if (CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64" AND VLLM_RVV_VLEN AND
@@ -645,7 +660,33 @@ if (ENABLE_X86_ISA)
         "csrc/cpu/layernorm.cpp"
         "csrc/cpu/mla_decode.cpp"
         "csrc/cpu/pos_encoding.cpp"
-        "csrc/cpu/dynamic_4bit_int_moe_cpu.cpp") 
+        "csrc/cpu/dynamic_4bit_int_moe_cpu.cpp")
+
+    # tetnic 2026-11-08 (see the target definitions below): standalone CPU MRV2 kernels in the x86 targets.
+    option(VLLM_CPU_STANDALONE_MRV2_OPS "Register standalone CPU MRV2 ops on x86 (tetnic Vulkan plugin)" ON)
+    if (VLLM_CPU_STANDALONE_MRV2_OPS)
+        list(APPEND VLLM_EXT_SRC_AVX512 "csrc/cpu/block_table.cpp" "csrc/cpu/input_batch.cpp")
+        list(APPEND VLLM_EXT_SRC_AVX2 "csrc/cpu/block_table.cpp" "csrc/cpu/input_batch.cpp")
+    endif() 
+    # tetnic 2026-11-14: GGUF packed-weight CPU kernels (gguf_cpu_dequant / gguf_cpu_linear) in every x86 tier.
+    list(APPEND VLLM_EXT_SRC_AVX512 "csrc/cpu/gguf_cpu.cpp")
+    list(APPEND VLLM_EXT_SRC_AVX2 "csrc/cpu/gguf_cpu.cpp")
+    # Hot dequant/dot loops: -O3 in every tier (the tiers default to -O2).
+    set_source_files_properties("csrc/cpu/gguf_cpu.cpp" PROPERTIES COMPILE_OPTIONS "-O3")
+    # tetnic 2026-12-23: AVX2 + FMA QSA kernels (Qwen4Exp sparse attention + cache row store) for the tiers that do
+    # not carry the AMX sgl-kernels/qsa.cpp. The file is empty without AVX2 (_C_BASE) and with AMX-BF16 (_C, which
+    # shares VLLM_EXT_SRC_AVX512), and it enables FMA per function, so no tier's flags change.
+    list(APPEND VLLM_EXT_SRC_AVX512 "csrc/cpu/sgl-kernels/qsa_avx2.cpp")
+    list(APPEND VLLM_EXT_SRC_AVX2 "csrc/cpu/sgl-kernels/qsa_avx2.cpp")
+    set_source_files_properties("csrc/cpu/sgl-kernels/qsa_avx2.cpp" PROPERTIES COMPILE_OPTIONS "-O3")
+    # tetnic 2026-12-23: AVX2 + FMA QSA indexer kernels (group compression, paged block scoring, top-k), same tiering.
+    list(APPEND VLLM_EXT_SRC_AVX512 "csrc/cpu/sgl-kernels/qsa_index_avx2.cpp")
+    list(APPEND VLLM_EXT_SRC_AVX2 "csrc/cpu/sgl-kernels/qsa_index_avx2.cpp")
+    set_source_files_properties("csrc/cpu/sgl-kernels/qsa_index_avx2.cpp" PROPERTIES COMPILE_OPTIONS "-O3")
+    # tetnic 2026-12-23: AVX2 + FMA fused HyperConnection combine + mix, same tiering.
+    list(APPEND VLLM_EXT_SRC_AVX512 "csrc/cpu/sgl-kernels/hyperconnection_avx2.cpp")
+    list(APPEND VLLM_EXT_SRC_AVX2 "csrc/cpu/sgl-kernels/hyperconnection_avx2.cpp")
+    set_source_files_properties("csrc/cpu/sgl-kernels/hyperconnection_avx2.cpp" PROPERTIES COMPILE_OPTIONS "-O3")
 
     message(STATUS "CPU extension (AVX512F + BF16 + VNNI + AMX) source files: ${VLLM_EXT_SRC_AVX512} ${VLLM_EXT_SRC_SGL}")
     message(STATUS "CPU extension (AVX512F) source files: ${VLLM_EXT_SRC_AVX512}")
@@ -703,6 +744,48 @@ if (ENABLE_X86_ISA)
         USE_SABI 3
         WITH_SOABI
     )
+
+    # tetnic 2026-11-13: baseline x86-64 tier for CPUs without AVX2 (AVX-only Sandy/Ivy Bridge and older). The CPU
+    # install helper must run on whatever people download tetnic onto; _C (AMX), _C_AVX512 and _C_AVX2 all SIGILL there.
+    # Same sources as _C_AVX2, no ISA flags beyond x86-64 (cpu_types.hpp takes the scalar vec_op without __AVX2__), and
+    # its own dnnl_ext copy built with the same flags (the shared one is AVX2 on an AVX2 build host).
+    # vllm/platforms/cpu.py imports it when torch reports no AVX2. Knob: -DVLLM_CPU_BASELINE_TIER=OFF.
+    option(VLLM_CPU_BASELINE_TIER "Build _C_BASE for x86 CPUs without AVX2" ON)
+    if (VLLM_CPU_BASELINE_TIER)
+        set(CXX_COMPILE_FLAGS_BASE ${CXX_COMPILE_FLAGS})
+        list(REMOVE_ITEM CXX_COMPILE_FLAGS_BASE "-mf16c")
+        message(STATUS "CPU extension (x86-64 baseline) compile flags: ${CXX_COMPILE_FLAGS_BASE}")
+        add_library(dnnl_ext_base OBJECT "csrc/cpu/dnnl_helper.cpp")
+        target_include_directories(
+            dnnl_ext_base
+            PUBLIC ${oneDNN_SOURCE_DIR}/include
+            PUBLIC ${oneDNN_BINARY_DIR}/include
+            PRIVATE ${oneDNN_SOURCE_DIR}/src
+        )
+        target_link_libraries(dnnl_ext_base dnnl torch)
+        target_compile_options(dnnl_ext_base PRIVATE ${CXX_COMPILE_FLAGS_BASE} -fPIC)
+        define_extension_target(
+            _C_BASE
+            DESTINATION vllm
+            LANGUAGE CXX
+            SOURCES ${VLLM_EXT_SRC_AVX2}
+            LIBRARIES numa dnnl_ext_base
+            COMPILE_FLAGS ${CXX_COMPILE_FLAGS_BASE}
+            USE_SABI 3
+            WITH_SOABI
+        )
+    endif()
+    # tetnic 2026-11-08: register the standalone (no-Triton) Model Runner V2 CPU ops on x86 too. Upstream does this only
+    # for non-x86 (below), but our Vulkan plugin boxes (amd5900, nuc) are x86 and run that runner now that vLLM main
+    # removed Model Runner V1 (#63373). block_table.cpp + input_batch.cpp are added to the x86 source lists above.
+    # Knob: -DVLLM_CPU_STANDALONE_MRV2_OPS=OFF builds exactly what upstream builds.
+    if (VLLM_CPU_STANDALONE_MRV2_OPS)
+        foreach(_tgt _C _C_AVX512 _C_AVX2 _C_BASE)
+            if (TARGET ${_tgt})
+                target_compile_definitions(${_tgt} PRIVATE VLLM_STANDALONE_CPU_MRV2)
+            endif()
+        endforeach()
+    endif()
 else()
     message(STATUS "CPU extension source files: ${VLLM_EXT_SRC}")
     #

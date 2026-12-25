@@ -12,6 +12,7 @@ forwarded them straight through, so server-side defaults coming from
 discarded on the /v1/chat/completions and /v1/completions endpoints.
 """
 
+import vllm.envs as envs
 from vllm.entrypoints.openai.chat_completion.protocol import (
     BatchChatCompletionRequest,
     ChatCompletionRequest,
@@ -89,3 +90,123 @@ class TestCompletionPenaltyDefaults:
         ).to_sampling_params(16, _DEFAULTS)
         assert sp.presence_penalty == 1.5
         assert sp.frequency_penalty == 0.9
+
+
+GREEDY_DEFAULTS = {
+    "temperature": 0.0,
+    "presence_penalty": 1.5,
+    "frequency_penalty": 0.5,
+    "repetition_penalty": 1.8,
+}
+
+
+def _chat_greedy(**kwargs):
+    return ChatCompletionRequest(
+        model="test-model",
+        messages=[{"role": "user", "content": "hi"}],
+        **kwargs,
+    )
+
+
+def _compl(**kwargs):
+    return CompletionRequest(model="test-model", prompt="hi", **kwargs)
+
+
+class TestGreedyNeutralPenalties1564:
+    """1Cat #1564 (commit 90000203bb): at temperature=0 the argmax is
+    deterministic, so neutral penalties must be used even when a server
+    default sets non-neutral values; explicit user values always win."""
+
+    def test_greedy_neutralizes_server_defaults_chat(self):
+        sp = _chat_greedy(temperature=0.0).to_sampling_params(100, GREEDY_DEFAULTS)
+        assert sp.temperature == 0.0
+        assert sp.presence_penalty == 0.0
+        assert sp.frequency_penalty == 0.0
+        assert sp.repetition_penalty == 1.0
+
+    def test_greedy_neutralizes_server_defaults_completion(self):
+        sp = _compl(temperature=0.0).to_sampling_params(100, GREEDY_DEFAULTS)
+        assert sp.temperature == 0.0
+        assert sp.presence_penalty == 0.0
+        assert sp.frequency_penalty == 0.0
+        assert sp.repetition_penalty == 1.0
+
+    def test_explicit_penalty_wins_under_greedy(self):
+        sp = _chat_greedy(
+            temperature=0.0,
+            presence_penalty=0.4,
+            frequency_penalty=0.3,
+            repetition_penalty=1.2,
+        ).to_sampling_params(100, GREEDY_DEFAULTS)
+        assert sp.presence_penalty == 0.4
+        assert sp.frequency_penalty == 0.3
+        assert sp.repetition_penalty == 1.2
+
+    def test_non_greedy_still_applies_server_defaults_chat(self):
+        # Regression guard: the 1564 change must not affect temp>0 paths.
+        sp = _chat_greedy(temperature=0.8).to_sampling_params(100, GREEDY_DEFAULTS)
+        assert sp.presence_penalty == 1.5
+        assert sp.frequency_penalty == 0.5
+        assert sp.repetition_penalty == 1.8
+
+    def test_non_greedy_still_applies_server_defaults_completion(self):
+        sp = _compl(temperature=0.8).to_sampling_params(100, GREEDY_DEFAULTS)
+        assert sp.presence_penalty == 1.5
+        assert sp.frequency_penalty == 0.5
+        assert sp.repetition_penalty == 1.8
+
+    def test_greedy_neutralizes_server_defaults_responses(self):
+        from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+
+        req = ResponsesRequest(
+            model="test-model",
+            input="hi",
+            temperature=0.0,
+            presence_penalty=None,
+            frequency_penalty=None,
+            repetition_penalty=None,
+        )
+        sp = req.to_sampling_params(100, GREEDY_DEFAULTS)
+        assert sp.presence_penalty == 0.0
+        assert sp.frequency_penalty == 0.0
+        assert sp.repetition_penalty == 1.0
+
+
+class TestGreedyNeutralKnoff1564:
+    """VLLM_GREEDY_NEUTRAL_PENALTIES=0 restores the pre-1564 behavior: at
+    temperature=0 the server default applies when the user left the penalty
+    unset (no neutralization)."""
+
+    @staticmethod
+    def _set_knob_off(monkeypatch):
+        monkeypatch.setenv("VLLM_GREEDY_NEUTRAL_PENALTIES", "0")
+        try:
+            envs.__getattr__.cache_clear()
+        except AttributeError:
+            pass  # envs cache not enabled in this process
+
+    def test_knob_off_greedy_applies_server_defaults_chat(self, monkeypatch):
+        self._set_knob_off(monkeypatch)
+        sp = _chat_greedy(temperature=0.0).to_sampling_params(100, GREEDY_DEFAULTS)
+        assert sp.presence_penalty == 1.5
+        assert sp.frequency_penalty == 0.5
+        assert sp.repetition_penalty == 1.8
+
+    def test_knob_off_greedy_applies_server_defaults_completion(self, monkeypatch):
+        self._set_knob_off(monkeypatch)
+        sp = _compl(temperature=0.0).to_sampling_params(100, GREEDY_DEFAULTS)
+        assert sp.presence_penalty == 1.5
+        assert sp.frequency_penalty == 0.5
+        assert sp.repetition_penalty == 1.8
+
+    def test_knob_off_explicit_penalty_still_wins(self, monkeypatch):
+        self._set_knob_off(monkeypatch)
+        sp = _chat_greedy(
+            temperature=0.0,
+            presence_penalty=0.4,
+            frequency_penalty=0.3,
+            repetition_penalty=1.2,
+        ).to_sampling_params(100, GREEDY_DEFAULTS)
+        assert sp.presence_penalty == 0.4
+        assert sp.frequency_penalty == 0.3
+        assert sp.repetition_penalty == 1.2

@@ -5,9 +5,9 @@
 Implements the HyperConnection residual scheme proposed in
 "HyperConnections" (https://arxiv.org/abs/2409.19606). This CPU variant
 delays each HC combine to the following HC mix boundary. On AVX-512 BF16
-builds the whole combine + mix runs as one C++ op
-(`hc_gated_residual_mix_cpu`) over projection weights packed once after
-loading; otherwise the glue stays plain PyTorch around the vLLM Linear
+and on AVX2 + FMA builds the whole combine + mix runs as one C++ op
+(`hc_gated_residual_mix_cpu`); the AVX-512 kernel reads projection weights
+packed once after loading, the AVX2 kernel the plain matrices. Otherwise the glue stays plain PyTorch around the vLLM Linear
 projections so CPU torch.compile (Inductor) fuses it.
 
 Hidden states between layers have shape `[..., HC*HS]` with HS inner
@@ -38,6 +38,20 @@ from ..common.hyperconnection import (
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
 )
+
+
+def hc_cpu_kernel_isa() -> str | None:
+    """ISA of the fused HyperConnection kernel, None when there is none to run.
+
+    The AVX2 + FMA build (csrc/cpu/sgl-kernels/hyperconnection_avx2.cpp) names
+    itself through the `hc_cpu_kernel_isa` op; the AMX build has no such op.
+    """
+    if not hasattr(torch.ops._C, "hc_gated_residual_mix_cpu"):
+        return None
+    if hasattr(torch.ops._C, "hc_cpu_kernel_isa"):
+        isa = torch.ops._C.hc_cpu_kernel_isa()
+        return None if isa == "none" else isa
+    return "amx"
 
 
 # ---------------------------------------------------------------------------
@@ -119,8 +133,9 @@ class GatedResidual(nn.Module):
             prefix=maybe_prefix(prefix, "input_mix_weight_up"),
             return_bias=False,
         )
-        if hasattr(torch.ops._C, "hc_gated_residual_mix_cpu"):
-            # The fused CPU kernel packs the projection weights itself after
+        self._fused_isa = hc_cpu_kernel_isa()
+        if self._fused_isa is not None:
+            # The fused CPU kernel takes over the projection weights after
             # loading, so skip the generic CPU GEMM packing.
             self._down_proj._cpu_skip_gemm_dispatch = True
             self.input_mix_weight_up._cpu_skip_gemm_dispatch = True
@@ -136,10 +151,11 @@ class GatedResidual(nn.Module):
     def process_weights_after_loading(self) -> None:
         down_weight = self._down_proj.weight
         up_weight = self.input_mix_weight_up.weight
-        # convert_weight_packed needs 16-row and 32-column multiples; a
-        # weight that is no longer 2D was already packed and freed.
+        # convert_weight_packed needs 16-row and 32-column multiples (kept as
+        # the one shape rule for both kernels); a weight that is no longer 2D
+        # was already taken over and freed.
         if (
-            not hasattr(torch.ops._C, "hc_gated_residual_mix_cpu")
+            self._fused_isa is None
             or down_weight.dtype != torch.bfloat16
             or down_weight.is_meta
             or down_weight.dim() != 2
@@ -150,9 +166,14 @@ class GatedResidual(nn.Module):
             or self.hidden_size % 16
         ):
             return
-        self._packed_down_weight = torch.ops._C.convert_weight_packed(down_weight)
-        self._packed_up_weight = torch.ops._C.convert_weight_packed(up_weight)
-        # The fused op reads only the packed copies.
+        if self._fused_isa == "avx2":
+            # The AVX2 kernel reads the plain row-major matrices.
+            self._packed_down_weight = down_weight.detach().contiguous()
+            self._packed_up_weight = up_weight.detach().contiguous()
+        else:
+            self._packed_down_weight = torch.ops._C.convert_weight_packed(down_weight)
+            self._packed_up_weight = torch.ops._C.convert_weight_packed(up_weight)
+        # The fused op reads only these copies.
         for proj in (self._down_proj, self.input_mix_weight_up):
             proj.weight = nn.Parameter(
                 torch.empty(0, dtype=down_weight.dtype), requires_grad=False

@@ -1,0 +1,22 @@
+--- a/csrc/sm70_turbomind/ops/qwen38_prefill_cutlass.cu
++++ b/csrc/sm70_turbomind/ops/qwen38_prefill_cutlass.cu
+@@ -67,7 +67,7 @@
+   }
+   const int64_t k = in_feats.size(1);
+   const int64_t n = dense_weight.size(1);
+-  if (in_feats.size(0) < 8000 || in_feats.size(0) > 8192 || k <= 0 ||
++  if (in_feats.size(0) < 6500 || in_feats.size(0) > 8192 || k <= 0 ||
+       k % 128 != 0 || n <= 0 || n % 128 != 0) {
+     return false;
+   }
+--- a/csrc/sm70_turbomind/ops/awq_sm70_gemm.cu
++++ b/csrc/sm70_turbomind/ops/awq_sm70_gemm.cu
+@@ -4291,7 +4291,7 @@
+ bool sm70_fp8_prefill_cutlass_gated_silu_enabled(
+     const torch::Tensor& in_feats, const torch::Tensor& dense_weight) {
+   const char* raw = std::getenv("VLLM_SM70_FP8_PREFILL_CUTLASS");
+-  return (raw == nullptr || std::atoi(raw) != 0) && in_feats.size(0) >= 8000 &&
++  return (raw == nullptr || std::atoi(raw) != 0) && in_feats.size(0) >= 6500 &&
+          in_feats.size(0) <= 8192 && in_feats.size(1) > 0 &&
+          in_feats.size(1) % 128 == 0 && dense_weight.size(1) > 0 &&
+          dense_weight.size(1) % 128 == 0;

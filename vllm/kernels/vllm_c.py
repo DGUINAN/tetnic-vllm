@@ -39,6 +39,8 @@ def rms_norm(
         torch.ops._C.rms_norm(output, x, weight, epsilon)
         return output.reshape(original_shape)
 
+    if weight is None:  # the V100 build of this kernel needs a weight
+        weight = torch.ones(x.shape[-1], device=x.device, dtype=x.dtype)
     output = torch.empty(x.shape, device=x.device, dtype=x.dtype)
     torch.ops._C.rms_norm(output, x, weight, epsilon)
     return output

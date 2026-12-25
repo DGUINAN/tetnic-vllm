@@ -11,6 +11,17 @@
 
 void release_dnnl_matmul_handler(int64_t handler);
 
+// GGUF packed-weight CPU kernels (csrc/cpu/gguf_cpu.cpp).
+torch::Tensor gguf_cpu_dequant(torch::Tensor qw, int64_t type, int64_t N,
+                               int64_t K);
+torch::Tensor gguf_cpu_linear(torch::Tensor x, torch::Tensor qw, int64_t type,
+                              int64_t N, int64_t K, int64_t mode, int64_t tile);
+std::string gguf_cpu_isa();
+torch::Tensor gguf_cpu_linear_multi(torch::Tensor x, at::TensorList qws,
+                                    c10::IntArrayRef types, c10::IntArrayRef ns,
+                                    int64_t K, int64_t decode_m,
+                                    int64_t decode_mode, int64_t tile);
+
 int64_t create_onednn_scaled_mm_handler(const torch::Tensor& b,
                                         const torch::Tensor& b_scales,
                                         at::ScalarType output_type,
@@ -219,6 +230,28 @@ void qsa_sparse_attention_cpu(
 
 void qsa_store_cache_rows_cpu(at::Tensor& cache, const at::Tensor& slot_mapping,
                               const at::Tensor& rows);
+
+// tetnic 2026-12-23: dense attention + packed cache writer for the AVX2
+// QSA tier (csrc/cpu/sgl-kernels/qsa_avx2.cpp).
+void qsa_reshape_and_cache_cpu(const at::Tensor& key, const at::Tensor& value,
+                               at::Tensor& key_cache, at::Tensor& value_cache,
+                               const at::Tensor& slot_mapping);
+void qsa_dense_attention_cpu(const at::Tensor& query,
+                             const at::Tensor& key_cache,
+                             const at::Tensor& value_cache,
+                             const at::Tensor& query_start_loc,
+                             const at::Tensor& seq_lens,
+                             const at::Tensor& block_table, double scale,
+                             at::Tensor& output);
+
+// tetnic 2026-12-23: only defined by the AVX2 + FMA QSA build
+// (csrc/cpu/sgl-kernels/qsa_avx2.cpp); names the kernel behind the QSA ops.
+std::string qsa_cpu_kernel_isa();
+
+// tetnic 2026-12-23: only defined by the AVX2 + FMA HyperConnection build
+// (csrc/cpu/sgl-kernels/hyperconnection_avx2.cpp), whose projection weights are
+// plain row-major BF16 instead of convert_weight_packed output.
+std::string hc_cpu_kernel_isa();
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_gated_residual_mix_cpu(
     const at::Tensor& hidden, const std::optional<at::Tensor>& block_output,
@@ -642,6 +675,20 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
 
   ops.impl("dynamic_4bit_int_moe", torch::kCPU, &dynamic_4bit_int_moe_cpu);
 
+  // GGUF packed weights (Q4_K/Q5_K/Q6_K/Q8_0): dequant and linear.
+  ops.def(
+      "gguf_cpu_dequant(Tensor qw, int type, int N, int K) -> Tensor");
+  ops.impl("gguf_cpu_dequant", torch::kCPU, &gguf_cpu_dequant);
+  ops.def(
+      "gguf_cpu_linear(Tensor x, Tensor qw, int type, int N, int K, int mode,"
+      " int tile) -> Tensor");
+  ops.impl("gguf_cpu_linear", torch::kCPU, &gguf_cpu_linear);
+  ops.def("gguf_cpu_isa() -> str", &gguf_cpu_isa);
+  ops.def(
+      "gguf_cpu_linear_multi(Tensor x, Tensor[] qws, int[] types, int[] ns, int K,"
+      " int decode_m, int decode_mode, int tile) -> Tensor");
+  ops.impl("gguf_cpu_linear_multi", torch::kCPU, &gguf_cpu_linear_multi);
+
   // Activation ops
 
   // Activation function used in SwiGLU.
@@ -1058,6 +1105,73 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "cos_sin_cache, int rope_dim) -> Tensor");
   ops.impl("inverse_gptj_rope_o_proj_cpu", torch::kCPU,
            &inverse_gptj_rope_o_proj_cpu);
+#endif
+
+#if defined(__x86_64__) && defined(__AVX2__) && !defined(__AMX_BF16__)
+  // tetnic 2026-12-23: AVX2 + FMA QSA kernels for the x86 tiers without
+  // AVX512-BF16 / AMX (csrc/cpu/sgl-kernels/qsa_avx2.cpp). Same op names and
+  // tensor contract as the AMX kernels above, so Python callers do not change.
+  ops.def(
+      "qsa_sparse_attention_cpu(Tensor query, Tensor key_cache, Tensor "
+      "value_cache, Tensor block_indices, Tensor block_table, Tensor "
+      "token_to_req, Tensor query_positions, Tensor seq_lens, int "
+      "compress_ratio, float scale, Tensor(a!) output) -> ()");
+  ops.impl("qsa_sparse_attention_cpu", torch::kCPU, &qsa_sparse_attention_cpu);
+
+  ops.def(
+      "qsa_store_cache_rows_cpu(Tensor(a!) cache, Tensor slot_mapping, "
+      "Tensor rows) -> ()");
+  ops.impl("qsa_store_cache_rows_cpu", torch::kCPU, &qsa_store_cache_rows_cpu);
+
+  ops.def("qsa_cpu_kernel_isa() -> str", &qsa_cpu_kernel_isa);
+
+  // tetnic 2026-12-23: AVX2 + FMA fused HyperConnection combine + mix
+  // (csrc/cpu/sgl-kernels/hyperconnection_avx2.cpp). Same schema as the AMX
+  // kernel above; the "packed" weights are the plain BF16 matrices here.
+  ops.def(
+      "hc_gated_residual_mix_cpu(Tensor hidden, Tensor? block_output, "
+      "Tensor? injection, Tensor norm_weight, Tensor packed_down_weight, "
+      "Tensor packed_up_weight, int hc_count, int lowrank, float eps, "
+      "int num_injection) -> "
+      "(Tensor, Tensor, Tensor)");
+  ops.impl("hc_gated_residual_mix_cpu", torch::kCPU,
+           &hc_gated_residual_mix_cpu);
+  ops.def("hc_cpu_kernel_isa() -> str", &hc_cpu_kernel_isa);
+
+  // tetnic 2026-12-23: AVX2 + FMA QSA indexer kernels
+  // (csrc/cpu/sgl-kernels/qsa_index_avx2.cpp): group compression, paged block
+  // scoring, top-k selection. Same schemas as the AVX-512 kernels above.
+  ops.def(
+      "qsa_compress_groups_cpu(Tensor raw_keys, Tensor? raw_positions, "
+      "Tensor compressor_state_cache, Tensor compressor_state_block_table, "
+      "Tensor token_to_req, Tensor query_start_loc, Tensor logical_positions, "
+      "Tensor compressed_slots, int compress_ratio, Tensor? rope_cache) -> "
+      "(Tensor, Tensor, Tensor)");
+  ops.impl("qsa_compress_groups_cpu", torch::kCPU, &qsa_compress_groups_cpu);
+
+  ops.def(
+      "paged_mqa_logits_cpu(Tensor q, Tensor kvcache, Tensor? weight, "
+      "Tensor seq_lens, Tensor page_table, int block_size, int max_seq_len, "
+      "bool has_k_scale=True, float score_scale=1.0, Tensor? "
+      "token_to_req=None) -> Tensor");
+  ops.impl("paged_mqa_logits_cpu", torch::kCPU, &paged_mqa_logits_cpu);
+
+  ops.def(
+      "topk_transform_512_cpu(Tensor scores, Tensor seq_lens, Tensor? "
+      "page_tables, Tensor(a!)? out_page_indices, int page_size, Tensor(b!)? "
+      "out_raw_indices) -> ()");
+  ops.impl("topk_transform_512_cpu", torch::kCPU, &topk_transform_512_cpu);
+  ops.def(
+      "qsa_reshape_and_cache_cpu(Tensor key, Tensor value, Tensor(a!) "
+      "key_cache, Tensor(a!) value_cache, Tensor slot_mapping) -> ()");
+  ops.impl("qsa_reshape_and_cache_cpu", torch::kCPU,
+           &qsa_reshape_and_cache_cpu);
+
+  ops.def(
+      "qsa_dense_attention_cpu(Tensor query, Tensor key_cache, Tensor "
+      "value_cache, Tensor query_start_loc, Tensor seq_lens, Tensor "
+      "block_table, float scale, Tensor(a!) output) -> ()");
+  ops.impl("qsa_dense_attention_cpu", torch::kCPU, &qsa_dense_attention_cpu);
 #endif
 
 #if (defined(__AVX512BF16__) && defined(__AVX512F__) && \

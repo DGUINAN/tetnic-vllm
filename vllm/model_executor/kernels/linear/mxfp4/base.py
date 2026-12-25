@@ -12,7 +12,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from ..base import LinearKernel
 
 
-@dataclass(slots=True)
+@dataclass
 class MxFp4LinearLayerConfig:
     """Configuration for an MXFP4 linear layer.
 

@@ -318,6 +318,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     scheduler.finished_req_ids = set()
     scheduler.finished_req_ids_dict = None
     scheduler.grammar_compile_error_reqs = {}
+    scheduler.admission_reject_reqs = set()
     scheduler.encoder_cache_mismatch_reqs = set()
     scheduler.dropped_streaming_updates = []
     scheduler.vllm_config = Mock()
@@ -677,7 +678,9 @@ def test_reset_prefix_cache_with_inflight_output_under_kv_pressure(pp_size: int)
     scheduler._preempt_request = counting_preempt  # type: ignore[method-assign]
 
     resets = 0
-    reset_steps = {6, 14} if pp_size == 1 else {6, 7, 18, 19}
+    # Tetnic's scheduling shifts the stale window: main's {6, 7, 18, 19} never
+    # re-preempts with a stale share here, {5, 6, 17, 18} does (T16).
+    reset_steps = {6, 14} if pp_size == 1 else {5, 6, 17, 18}
 
     def before_step(step: int, engine: PipelinedEngine):
         nonlocal resets

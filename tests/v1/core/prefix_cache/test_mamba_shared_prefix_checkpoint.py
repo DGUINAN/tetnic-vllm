@@ -58,11 +58,13 @@ def _stub(manager, block_size, hash_block_size):
     return SimpleNamespace(
         cache_config=SimpleNamespace(block_size=block_size),
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
+        _step_prefill_cap=0,
         max_num_scheduled_tokens=1 << 20,
         num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
         hash_block_size=hash_block_size,
         mamba_has_prefill_checkpoint_blocks=False,
         mamba_partial_cache_hit=partial_hit,
+        external_hit_reprefill_tokens=0,
         mamba_shared_prefix_checkpoint=(
             partial_hit and manager.mamba_shared_prefix_checkpoint
         ),
@@ -385,3 +387,52 @@ def test_disabled_by_default():
     )
     request.shared_prefix_boundary = 2000
     assert Scheduler._mamba_block_aligned_split(stub, request, 8192) == 1536
+
+
+# --------------------------------------------------------------------------
+# tetnic (1Cat #1297 intent): the chat front end's end-of-last-message
+# checkpoint, fed through Scheduler._requested_junction.
+# --------------------------------------------------------------------------
+
+
+def _prefill_with_hint(manager, stub, request, hint):
+    request.requested_prefix_checkpoint = hint
+    blocks, local, junction = manager.get_computed_blocks(request)
+    request.shared_prefix_boundary = junction
+    request.shared_prefix_boundary = Scheduler._requested_junction(
+        stub, request, local)
+    # _prefill re-derives the junction from the lookup; keep ours.
+    real = manager.get_computed_blocks
+    manager.get_computed_blocks = lambda r: (blocks, local,
+                                             request.shared_prefix_boundary)
+    try:
+        return _prefill(manager, stub, request)
+    finally:
+        manager.get_computed_blocks = real
+
+
+@pytest.mark.parametrize("hinted", [False, True])
+def test_next_agent_turn_resumes_at_the_end_of_the_last_message(hinted):
+    """Turn 1 = conversation (2000 tokens) + a generation prompt; turn 2
+    repeats the conversation and then diverges (a reasoning template renders
+    the finished assistant turn differently). With the hint, turn 1 caches
+    recurrent state at the end of the last message and turn 2 resumes there;
+    without it, turn 2 falls back to an earlier boundary."""
+    block_size, hash_block_size = 512, 32
+    manager = _manager(block_size, hash_block_size)
+    stub = _stub(manager, block_size, hash_block_size)
+    assert stub.mamba_shared_prefix_checkpoint
+    conversation = 2000
+    turn1 = make_request("turn1", PREFIX[:conversation] + [-1] * 20,
+                         hash_block_size, sha256)
+    if hinted:
+        _prefill_with_hint(manager, stub, turn1, conversation)
+    else:
+        _prefill(manager, stub, turn1)
+    hit = _sibling_hit(manager, conversation, [-2] * 600, hash_block_size)
+    floor = conversation - conversation % hash_block_size  # 1984
+    if hinted:
+        # EAGLE block drop costs one hash unit below the cached state.
+        assert hit == floor - hash_block_size, hit
+    else:
+        assert hit < floor - hash_block_size, hit

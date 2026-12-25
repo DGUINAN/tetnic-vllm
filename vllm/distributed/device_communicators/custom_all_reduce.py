@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from contextlib import contextmanager
 from typing import Literal, cast
 
@@ -35,6 +36,7 @@ except ImportError:
 
 logger = init_logger(__name__)
 
+_GRAPH_COPY = os.environ.get("VLLM_CUSTOM_AR_GRAPH_COPY", "0") == "1"
 _ReduceScatterBackend = Literal["legacy", "mnnvl_lamport", "mnnvl_multimem"]
 _MNNVL_MULTIMEM_REDUCE_SCATTER_WORLD_SIZES = (2, 4, 8)
 
@@ -570,7 +572,14 @@ class CustomAllreduce:
             return None
         if self._IS_CAPTURING:
             if torch.cuda.is_current_stream_capturing():
-                return self.all_reduce(input, registered=self._capture_registered)
+                # tetnic: VLLM_CUSTOM_AR_GRAPH_COPY=1 captures the copy into
+                # the pre-registered IPC buffer instead of IPC-registering the
+                # graph's own buffers, which fails ("invalid argument") when
+                # they are virtual-memory allocations (expandable_segments,
+                # cumem). Costs one device copy per all-reduce in the graph.
+                return self.all_reduce(
+                    input, registered=(not _GRAPH_COPY) and self._capture_registered
+                )
             else:
                 # If warm up, mimic the allocation pattern since custom
                 # allreduce is out-of-place.

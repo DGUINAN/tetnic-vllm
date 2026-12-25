@@ -979,6 +979,74 @@ class TestSafeApplyChatTemplateDeveloperRole:
         assert "<|im_start|>system" in result
         assert "Be concise." in result
 
+    def test_two_system_messages_merged_after_template_rejects(
+        self, model_config, tokenizer
+    ):
+        conversation: list[ConversationMessage] = [
+            {"role": "system", "content": "Alpha"},
+            {"role": "user", "content": "Hello"},
+            {"role": "system", "content": "Beta"},
+            {"role": "user", "content": "What is 2+2?"},
+        ]
+        result = safe_apply_chat_template(
+            model_config,
+            tokenizer,
+            conversation,
+            chat_template=SYSTEM_FIRST_TEMPLATE,
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        assert result.count('\n\n') == 1
+        assert 'Alpha\n\nBeta' in result
+        assert "What is 2+2?" in result
+
+    def test_single_system_prompt_unaffected_by_knob_on(
+        self, model_config, tokenizer
+    ):
+        conversation: list[ConversationMessage] = [
+            {"role": "system", "content": "Alpha"},
+            {"role": "user", "content": "What is 2+2?"},
+        ]
+        result = safe_apply_chat_template(
+            model_config,
+            tokenizer,
+            conversation,
+            chat_template=SYSTEM_FIRST_TEMPLATE,
+            tokenize=True,
+            add_generation_prompt=True,
+        )
+        baseline = tokenizer.apply_chat_template(
+            conversation=conversation,
+            chat_template=SYSTEM_FIRST_TEMPLATE,
+            tokenize=True,
+            return_dict=False,
+            add_generation_prompt=True,
+        )
+        assert result == baseline
+
+    def test_two_system_messages_knob_off_still_rejects(
+        self, model_config, tokenizer, monkeypatch
+    ):
+        monkeypatch.setenv("VLLM_MERGE_SYSTEM_MESSAGES", "0")
+        conversation: list[ConversationMessage] = [
+            {"role": "system", "content": "Alpha"},
+            {"role": "user", "content": "Hello"},
+            {"role": "system", "content": "Beta"},
+            {"role": "user", "content": "What is 2+2?"},
+        ]
+        with pytest.raises(
+            VLLMValidationError,
+            match="System message must be at the beginning",
+        ):
+            safe_apply_chat_template(
+                model_config,
+                tokenizer,
+                conversation,
+                chat_template=SYSTEM_FIRST_TEMPLATE,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+
 
 SYSTEM_FIRST_TEMPLATE = (
     "{% for message in messages %}"

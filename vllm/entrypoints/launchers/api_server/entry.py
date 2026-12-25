@@ -191,6 +191,12 @@ async def run_server_worker(
         args,
         client_config=client_config,
     ) as engine_client:
+        # tetnic: msgpack-over-ZMQ endpoint for non-HTTP clients (Java), when VLLM_TETNIC_IPC_PORT is set
+        tetnic_ipc_task = None
+        if not client_config or client_config.get("client_index", 0) == 0:
+            from vllm.entrypoints.tetnic_ipc import maybe_start
+
+            tetnic_ipc_task = maybe_start(engine_client, args)
         shutdown_task = await build_and_serve(
             engine_client, listen_address, sock, args, peer_loads, **uvicorn_kwargs
         )
@@ -215,6 +221,10 @@ def main():
     # This section should be in sync with vllm/entrypoints/cli/main.py for CLI
     # entrypoints.
     cli_env_setup()
+    # tetnic: settings staged through the IPC door admin API apply to this start (tetnic_knobs.py)
+    from vllm.entrypoints.tetnic_knobs import apply_pending_at_start
+
+    apply_pending_at_start()
     parser = FlexibleArgumentParser(
         description="vLLM OpenAI-Compatible RESTful API server."
     )

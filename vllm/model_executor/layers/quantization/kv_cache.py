@@ -87,6 +87,20 @@ class BaseKVCacheMethod(QuantizeMethodBase):
                 layer._v_scale_cpu = layer._v_scale.detach().to("cpu")
             return
 
+        if getattr(layer, "_force_unit_fp8_e5m2_kv_scales", False):
+            # e5m2 KV on V100 uses the native e5m2 range. Do not reuse
+            # e4m3 checkpoint KV scales.
+            for name in ("_k_scale", "_v_scale", "_q_scale", "_prob_scale"):
+                if hasattr(layer, name):
+                    getattr(layer, name).copy_(1.0)
+            layer._k_scale_float = 1.0
+            layer._v_scale_float = 1.0
+            layer._q_scale_float = 1.0
+            for name in ("k_scale", "v_scale", "q_scale", "prob_scale"):
+                if hasattr(layer, name):
+                    delattr(layer, name)
+            return
+
         # skip if there are no weights to process
         if not hasattr(layer, "q_scale"):
             assert not hasattr(layer, "k_scale")

@@ -29,7 +29,10 @@ from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
 from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
 from vllm.models.qwen4_exp.common import qsa_indexer
 from vllm.models.qwen4_exp.common.hyperconnection import HyperConnectionConfig
-from vllm.models.qwen4_exp.cpu.hyperconnection import GatedResidual
+from vllm.models.qwen4_exp.cpu.hyperconnection import (
+    GatedResidual,
+    hc_cpu_kernel_isa,
+)
 from vllm.models.qwen4_exp.cpu.ngram_embedding import (
     Qwen4ExpPLEEmbedding,
     Qwen4ExpPLEMxfp8EmbeddingMethod,
@@ -142,9 +145,9 @@ def _make_gated_residual(
 
 
 requires_fused_hc = pytest.mark.skipif(
-    not hasattr(torch.ops._C, "hc_gated_residual_mix_cpu")
-    or not torch.cpu._is_amx_tile_supported(),
-    reason="fused HyperConnection CPU kernel needs an AMX build and host",
+    hc_cpu_kernel_isa() is None
+    or (hc_cpu_kernel_isa() == "amx" and not torch.cpu._is_amx_tile_supported()),
+    reason="fused HyperConnection CPU kernel needs an AMX or AVX2+FMA build and host",
 )
 
 
@@ -210,6 +213,38 @@ def test_fused_gated_residual_mix_matches_torch(dist_init: None, use_combine: bo
         torch.testing.assert_close(injection, ref_injection, rtol=1e-2, atol=1e-2)
     else:
         assert injection is None and ref_injection is None
+
+
+@requires_fused_hc
+@pytest.mark.parametrize("num_tokens", [1, 2, 3, 5, 47, 48, 49, 50, 97])
+@pytest.mark.parametrize("unit_injection", [False, True])
+def test_fused_gated_residual_batch_edges(
+    dist_init: None, num_tokens: int, unit_injection: bool
+):
+    """Every row of a batch gets the result it gets alone: batch sizes around
+    the row tiles of the kernels, each row compared with its one-row call and
+    with the PyTorch path."""
+    del dist_init
+    torch.manual_seed(11)
+    plain = _make_gated_residual(True, use_combine=True, fused=False)
+    fused = _make_gated_residual(True, use_combine=True, fused=True)
+    hc, hs = fused.hc_count, fused.hidden_size
+    hidden = torch.randn(num_tokens, hc * hs, dtype=torch.bfloat16)
+    block = torch.randn(num_tokens, hs, dtype=torch.bfloat16)
+    inj = None if unit_injection else torch.randn(num_tokens, hc, dtype=torch.bfloat16)
+
+    batch = fused.combine_and_mix(hidden, block, inj)
+    reference = plain.combine_and_mix(hidden, block, inj)
+    singles = [
+        fused.combine_and_mix(
+            hidden[i : i + 1], block[i : i + 1], None if inj is None else inj[i : i + 1]
+        )
+        for i in range(num_tokens)
+    ]
+    for part, (got, ref) in enumerate(zip(batch, reference)):
+        torch.testing.assert_close(got, ref, rtol=1e-2, atol=1e-2)
+        alone = torch.cat([single[part] for single in singles])
+        torch.testing.assert_close(got, alone, rtol=1e-2, atol=1e-2)
 
 
 @requires_fused_hc

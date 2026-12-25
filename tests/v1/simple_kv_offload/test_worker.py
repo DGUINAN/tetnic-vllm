@@ -163,7 +163,9 @@ def active_cpu_offload_connector(dist_init):
     worker = connector.worker_handler
     assert worker is not None
     try:
-        active = ActiveKVConnector(config, cache_config, kv_caches, torch.cuda.Stream())
+        active = ActiveKVConnector(
+            config, cache_config, {"k": gpu}, torch.cuda.Stream()
+        )
         assert worker.cpu_kv_caches is not None
         (cpu,) = worker.cpu_kv_caches.values()
         yield active, connector, gpu, cpu
@@ -410,7 +412,7 @@ def test_register_shared_kv_cache_storage(monkeypatch, layout: KVCacheLayout):
         cpu_capacity_bytes=kv_caches.memory.base_tensors[0].nbytes,
     )
     worker._backend = MagicMock()
-    monkeypatch.setattr("vllm.v1.simple_kv_offload.worker.PIN_MEMORY", False)
+    monkeypatch.setenv("VLLM_KV_HOST_PIN", "off")
 
     worker.register_kv_caches(kv_caches)
 
@@ -437,7 +439,9 @@ def test_explicit_cpu_blocks_bound_live_worker_allocation(monkeypatch, num_layer
     names = [f"layer.{i}" for i in range(num_layers)]
     config, caches = _allocate(names, num_blocks)
     worker = SimpleCPUOffloadWorker(None, config, 8 * BLOCK_BYTES, num_cpu_blocks=4)
-    monkeypatch.setattr("vllm.v1.simple_kv_offload.worker.PIN_MEMORY", False)
+    # tetnic: pinning is the VLLM_KV_HOST_PIN knob (host_settings.resolve_pin),
+    # not a worker-module PIN_MEMORY constant.
+    monkeypatch.setenv("VLLM_KV_HOST_PIN", "off")
     try:
         worker.register_kv_caches(caches)
         assert worker.num_cpu_blocks == 4
@@ -477,7 +481,7 @@ def test_register_kv_cache_storage_with_trailing_padding(monkeypatch):
         cpu_capacity_bytes=num_blocks * BLOCK_BYTES,
     )
     worker._backend = MagicMock()
-    monkeypatch.setattr("vllm.v1.simple_kv_offload.worker.PIN_MEMORY", False)
+    monkeypatch.setenv("VLLM_KV_HOST_PIN", "off")
 
     worker.register_kv_caches(kv_caches)
 
@@ -509,7 +513,7 @@ def test_register_separate_kv_head_groups(monkeypatch):
         cpu_capacity_bytes=kv_caches.memory.base_tensors[0].nbytes,
     )
     worker._backend = MagicMock()
-    monkeypatch.setattr("vllm.v1.simple_kv_offload.worker.PIN_MEMORY", False)
+    monkeypatch.setenv("VLLM_KV_HOST_PIN", "off")
 
     worker.register_kv_caches(kv_caches)
 
@@ -643,7 +647,7 @@ def test_register_mixed_page_sizes_in_one_cache_group(monkeypatch):
         cpu_capacity_bytes=sum(pages) * num_blocks,
     )
     worker._backend = MagicMock()
-    monkeypatch.setattr("vllm.v1.simple_kv_offload.worker.PIN_MEMORY", False)
+    monkeypatch.setenv("VLLM_KV_HOST_PIN", "off")
 
     worker.register_kv_caches(kv_caches)
 
@@ -698,7 +702,7 @@ def test_register_mixed_page_sizes_odd_block_counts(monkeypatch, rank_blocks):
         cpu_capacity_bytes=sum(pages) * rank_blocks,
     )
     worker._backend = MagicMock()
-    monkeypatch.setattr("vllm.v1.simple_kv_offload.worker.PIN_MEMORY", False)
+    monkeypatch.setenv("VLLM_KV_HOST_PIN", "off")
 
     worker.register_kv_caches(kv_caches)
 

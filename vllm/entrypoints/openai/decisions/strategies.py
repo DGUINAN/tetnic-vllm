@@ -99,13 +99,13 @@ def common_prefix_len(prompts: Sequence[Sequence[int]]) -> int:
     return len(shortest)
 
 
-@dataclass(slots=True)
+@dataclass
 class ReadContext:
     engine_client: EngineClient
     online_renderer: OnlineRenderer
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class DecisionLimits:
     max_questions: int
     max_options: int
@@ -114,14 +114,14 @@ class DecisionLimits:
     max_score_levels: int | None = None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class JointSlot:
     canvas: int
     width: int
     position: int
 
 
-@dataclass(slots=True)
+@dataclass
 class QuestionRead:
     probs: list[float]
     label_mass: float

@@ -4,13 +4,14 @@
 
 from collections.abc import Iterable
 
+import os
 import torch
 from torch import nn
 from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
-from vllm.distributed import tensor_model_parallel_all_gather
+from vllm.distributed import get_pp_group, tensor_model_parallel_all_gather
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -30,7 +31,7 @@ from vllm.model_executor.models.qwen3_next import (
 from vllm.model_executor.models.qwen3_next_mtp import (
     should_torch_compile_mtp_drafter,
 )
-from vllm.model_executor.models.utils import sequence_parallel_chunk
+from vllm.model_executor.models.utils import PPMissingLayer, sequence_parallel_chunk
 from vllm.sequence import IntermediateTensors
 
 from .interfaces import (
@@ -47,6 +48,13 @@ from .utils import (
     maybe_fuse_shared_experts,
     maybe_prefix,
 )
+
+
+# When VLLM_MTP_SHARE_IO=1 (e.g. VRAM-constrained GPUs), the MTP draft shares
+# the target model embed_tokens / lm_head modules instead of allocating its
+# own bf16 copies (saves ~4GB for a 248K-vocab 9B). load_eagle_model replaces
+# the PPMissingLayer placeholders below with the target modules.
+_MTP_SHARE_IO = os.environ.get("VLLM_MTP_SHARE_IO", "0") == "1"
 
 
 @support_torch_compile(
@@ -79,10 +87,15 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         self.mtp_start_layer_idx = config.num_hidden_layers
         self.num_mtp_layers = getattr(config, "mtp_num_hidden_layers", 1)
 
-        self.embed_tokens = VocabParallelEmbedding(
-            self.vocab_size,
-            config.hidden_size,
-        )
+        if _MTP_SHARE_IO:
+            # No bf16 copy: load_eagle_model swaps in the target model
+            # quantized embed module.
+            self.embed_tokens = PPMissingLayer()
+        else:
+            self.embed_tokens = VocabParallelEmbedding(
+                self.vocab_size,
+                config.hidden_size,
+            )
 
         # Workaround: mtp.fc is stored as BF16 in NVFP4 checkpoints but is
         # missing from hf_quant_config.json exclude_modules. Force unquantized.
@@ -211,14 +224,19 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "mtp")
         )
 
-        self.lm_head = ParallelLMHead(
-            config.vocab_size,
-            config.hidden_size,
-            quant_config=self.quant_config,
-            prefix=maybe_prefix(prefix, "lm_head"),
-        )
-        if config.tie_word_embeddings:
-            self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
+        if get_pp_group().is_last_rank and not _MTP_SHARE_IO:
+            self.lm_head = ParallelLMHead(
+                config.vocab_size,
+                config.hidden_size,
+                quant_config=self.quant_config,
+                prefix=maybe_prefix(prefix, "lm_head"),
+            )
+            if config.tie_word_embeddings:
+                self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
+        else:
+            # _MTP_SHARE_IO: placeholder replaced by the target lm_head in
+            # load_eagle_model.
+            self.lm_head = PPMissingLayer()
 
         self.logits_processor = LogitsProcessor(config.vocab_size)
 
@@ -294,6 +312,11 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def remap_weight_names(weights):
             for name, weight in weights:
+                if _MTP_SHARE_IO and any(
+                    key in name for key in ["embed_tokens", "lm_head"]
+                ):
+                    # Shared with the target model; the target holds the weights.
+                    continue
                 if self.is_unused_checkpoint_weight(name):
                     continue
                 if name.startswith("mtp."):

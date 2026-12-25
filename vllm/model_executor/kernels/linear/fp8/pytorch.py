@@ -358,6 +358,13 @@ class BlockWiseTorchFp8LinearKernel(Fp8BlockLinearKernel):
 
     def __init__(self, config: Fp8LinearLayerConfig) -> None:
         super().__init__(config)
+        cap = current_platform.get_device_capability()
+        # Device constant — do not call current_platform inside apply
+        # (torch.compile / Dynamo cannot graph-break on lru_cache).
+        # SM70 only: every other GPU keeps vLLM main's torch._scaled_mm path.
+        self.use_dequant_mm = (
+            current_platform.is_cuda() and cap is not None and cap.to_int() < 75
+        )
         act_scale_descriptor = config.activation_quant_key.scale
         self.quant_fp8 = QuantFP8(
             static=act_scale_descriptor.static,
@@ -376,20 +383,22 @@ class BlockWiseTorchFp8LinearKernel(Fp8BlockLinearKernel):
         # torch._scaled_mm DeepSeek-style (1x128, 128x128) block scaling is
         # only implemented for SM90 (Hopper) on NVIDIA CUDA. See PyTorch's
         # _check_deepseek_support():
-        # https://github.com/pytorch/pytorch/blob/33812ece06e2b0d597f73fbe41de03a83f9109f9/aten/src/ATen/native/cuda/ScaledBlas.cpp#L804-L820
+        # https://github.com/pytorch/pytorch/blob/33812ece06e2b0d597f73fbe41de03a83f9109f9/aten/src/ATen/native/cuda/ScaledBlas.cpp#L804-L820 # noqa: E501
+        # SM70/V100 (addition): dequant GEMM in apply_block_scaled_mm (no
+        # fp8e4nv, no Marlin 7.5). Every other capability is refused as in
+        # vLLM main.
         if current_platform.is_cuda():
-            is_sm90 = (
-                compute_capability == 90
-                if compute_capability is not None
-                else current_platform.is_device_capability(90)
-            )
-            if not is_sm90:
+            if compute_capability is None:
+                cap = current_platform.get_device_capability()
+                compute_capability = cap.to_int() if cap is not None else None
+            if compute_capability is not None and compute_capability < 75:
+                return True, None
+            if compute_capability != 90:
                 return (
                     False,
-                    (
-                        "DeepSeek-style (1x128, 128x128) block scaling on CUDA "
-                        "requires compute capability 90 (Hopper)."
-                    ),
+                    "DeepSeek-style (1x128, 128x128) block scaling on CUDA "
+                    "requires compute capability 90 (Hopper), or 70 (V100 "
+                    "dequant path).",
                 )
         return True, None
 
@@ -420,6 +429,26 @@ class BlockWiseTorchFp8LinearKernel(Fp8BlockLinearKernel):
         As: torch.Tensor,
         Bs: torch.Tensor,
     ) -> torch.Tensor:
+        if self.use_dequant_mm:
+            # V100: dequant block-scaled FP8, fp32 matmul. Slow; boots.
+            block_n, block_k = 128, 128
+            K = A.shape[-1]
+            N = B.shape[0]
+            Af = A.to(torch.float32).reshape(-1, K)
+            Asf = (
+                As.to(torch.float32)
+                .reshape(-1, As.shape[-1])
+                .repeat_interleave(block_k, dim=1)[:, :K]
+            )
+            Bf = B.to(torch.float32)
+            Bsf = (
+                Bs.to(torch.float32)
+                .repeat_interleave(block_n, dim=0)
+                .repeat_interleave(block_k, dim=1)[:N, :K]
+            )
+            out = (Af * Asf) @ (Bf * Bsf).t()
+            return out.to(self.config.out_dtype).reshape(*A.shape[:-1], N)
+
         # torch._scaled_mm implemented by cuBLASLt requires the M dimension to be a
         # multiple of 4; pad A (and its column-major scale) up and slice back.
         # https://docs.nvidia.com/cuda/cublas/index.html?highlight=128%2520element%25201D%2520and%2520128x128%25202D#scaling-factors-layouts

@@ -30,10 +30,33 @@ from vllm.vllm_flash_attn.flash_attn_interface import (  # noqa: E402
     is_fa_version_supported,
 )
 
-if not (FA2_AVAILABLE or FA3_AVAILABLE):
+# SM70 addition (FLASH_ATTN_V100): FA2/FA3 .so may be absent there, so V100
+# only warns and keeps the package importable. Every other device raises as
+# in vLLM main. Later (not in stone): FA2/FA3 on V100.
+def _sm70_device() -> bool:
+    try:
+        from vllm.platforms import current_platform
+
+        return bool(
+            current_platform.is_cuda() and current_platform.is_device_capability(70)
+        )
+    except Exception:
+        return False
+
+
+if not (FA2_AVAILABLE or FA3_AVAILABLE) and not _sm70_device():
     raise ImportError(
         "vllm.vllm_flash_attn requires the CUDA flash attention extensions "
         "(_vllm_fa2_C or _vllm_fa3_C). On ROCm, use upstream flash_attn."
+    )
+if not (FA2_AVAILABLE or FA3_AVAILABLE):
+    import warnings
+
+    warnings.warn(
+        "vllm.vllm_flash_attn: neither _vllm_fa2_C nor _vllm_fa3_C loaded. "
+        "FLASH_ATTN_V100 / 1Cat sidecar still works. Callers of "
+        "flash_attn_varlen_func need FA2/FA3.",
+        stacklevel=1,
     )
 
 __all__ = [

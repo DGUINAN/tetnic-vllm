@@ -13,6 +13,23 @@ from vllm import _cpu_ops as cpu_ops
 _LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
 
 
+def _qsa_indexer_ops_usable(*op_names: str) -> bool:
+    """Whether the loaded CPU extension has these ops in a form this CPU runs.
+
+    tetnic 2026-12-23: the AVX2 + FMA tier (csrc/cpu/sgl-kernels/
+    qsa_index_avx2.cpp) registers the same op names as the AVX-512 BF16 build;
+    that tier names itself through the `qsa_cpu_kernel_isa` op.
+    """
+    if not all(hasattr(torch.ops._C, name) for name in op_names):
+        return False
+    if hasattr(torch.ops._C, "qsa_cpu_kernel_isa"):
+        return (
+            torch.ops._C.qsa_cpu_kernel_isa() == "avx2"
+            and torch.cpu._is_avx2_supported()
+        )
+    return torch.cpu._is_avx512_bf16_supported()
+
+
 def _compute_visible_blocks(
     token_to_req: torch.Tensor,
     query_positions: torch.Tensor,
@@ -57,14 +74,10 @@ def qsa_select_paged_blocks(
         raise ValueError(
             "QSA indexer cache must be contiguous [pages, page_size, 1, 128]"
         )
-    if not (
-        torch.cpu._is_avx512_bf16_supported()
-        and hasattr(torch.ops._C, "paged_mqa_logits_cpu")
-        and hasattr(torch.ops._C, "topk_transform_512_cpu")
-    ):
+    if not _qsa_indexer_ops_usable("paged_mqa_logits_cpu", "topk_transform_512_cpu"):
         raise NotImplementedError(
-            "CPU QSA indexer selection requires AVX-512 BF16 and the compiled "
-            "CPU extension."
+            "CPU QSA indexer selection requires the compiled CPU extension with "
+            "the QSA indexer kernels (AVX-512 BF16, or AVX2+FMA)."
         )
 
     rows = q.shape[0]
@@ -131,12 +144,12 @@ def qsa_store_cache_rows(
     rows: torch.Tensor,
 ) -> None:
     """Store fixed-width rows in a CPU QSA cache."""
-    if not (
-        torch.cpu._is_avx512_bf16_supported()
-        and hasattr(torch.ops._C, "qsa_store_cache_rows_cpu")
-    ):
+    # tetnic 2026-12-23: the op is a plain row copy and is registered by the
+    # AMX build and by the AVX2 build; its presence is the whole requirement.
+    if not hasattr(torch.ops._C, "qsa_store_cache_rows_cpu"):
         raise NotImplementedError(
-            "CPU QSA cache stores require AVX-512 BF16 and the compiled CPU extension."
+            "CPU QSA cache stores require a compiled CPU extension with the QSA "
+            "kernels (AMX, or AVX2+FMA)."
         )
     cpu_ops.qsa_store_cache_rows_cpu(cache, slot_mapping, rows)
 
@@ -154,12 +167,10 @@ def qsa_compress_groups_with_ratio(
     rope_cache: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pool completed groups and return compacted `(pooled, first_positions, slots)`."""
-    if not (
-        torch.cpu._is_avx512_bf16_supported()
-        and hasattr(torch.ops._C, "qsa_compress_groups_cpu")
-    ):
+    if not _qsa_indexer_ops_usable("qsa_compress_groups_cpu"):
         raise NotImplementedError(
-            "CPU QSA compression requires AVX-512 BF16 and the compiled CPU extension."
+            "CPU QSA compression requires the compiled CPU extension with the QSA "
+            "indexer kernels (AVX-512 BF16, or AVX2+FMA)."
         )
     return cpu_ops.qsa_compress_groups_cpu(
         raw_keys,

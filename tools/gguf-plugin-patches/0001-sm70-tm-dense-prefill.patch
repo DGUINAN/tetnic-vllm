@@ -1,0 +1,91 @@
+--- tetnic-prod-1gpu-plugin-pf1108/vllm_gguf_plugin/quantization/sm70_tm.py	2026-11-08 19:06:47.052028397 +0800
++++ tetnic-prod-1gpu-plugin-tmblas/vllm_gguf_plugin/quantization/sm70_tm.py	2026-11-10 16:05:49.179954691 +0800
+@@ -331,9 +331,88 @@
+     return out
+ 
+ 
++_BLAS_MIN_M = int(os.environ.get("VLLM_GGUF_TM_BLAS_MIN_M", "0"))
++_BLAS_WS_BYTES = int(os.environ.get("VLLM_GGUF_TM_BLAS_WS_MIB", "64")) << 20
++_blas_buffer: dict[torch.device, torch.Tensor] = {}
++
++
++def _blas_scratch(device: torch.device) -> torch.Tensor | None:
++    """One small FP16 workspace per device, allocated outside graph capture."""
++    buf = _blas_buffer.get(device)
++    if buf is None:
++        if torch.cuda.is_current_stream_capturing():
++            return None
++        buf = torch.empty(_BLAS_WS_BYTES // 2, dtype=torch.half, device=device)
++        _blas_buffer[device] = buf
++        logger.info("GGUF TM dense prefill workspace %d MiB", _BLAS_WS_BYTES >> 20)
++    return buf
++
++
++def _blas_into(
++    out: torch.Tensor, col: int, s: TMShard, x2: torch.Tensor, buf: torch.Tensor
++) -> None:
++    """Write x2 @ dequant(s.weight).T into out[:, col:col + s.n] in blocks of
++    whole N tiles (32 rows), so the workspace stays small however large the
++    layer is. The packed weight stores N tiles consecutively, so a tile range
++    is a contiguous slice; the per-group stats need a column slice, copied to
++    stay contiguous. Whole-layer outputs are written in place."""
++    k = x2.shape[1]
++    n_block = max(1, (buf.numel() // k) // 32) * 32
++    if col == 0 and s.n == out.shape[1] and s.n <= n_block:
++        torch.ops._C.gguf_affine_blas_sm70_out(
++            out, x2, s.weight, s.stats, s.bits, buf[: k * s.n].view(k, s.n), s.group
++        )
++        return
++    low_bits = 2 if s.bits == 3 else (4 if s.bits in (5, 6) else s.bits)
++    words_per_row = k * low_bits // 32
++    flat = s.weight.view(-1)
++    block = torch.empty((x2.shape[0], min(n_block, s.n)), dtype=x2.dtype, device=x2.device)
++    for r0 in range(0, s.n, n_block):
++        r1 = min(s.n, r0 + n_block)
++        n_sub = r1 - r0
++        if n_sub != block.shape[1]:
++            block = torch.empty((x2.shape[0], n_sub), dtype=x2.dtype, device=x2.device)
++        torch.ops._C.gguf_affine_blas_sm70_out(
++            block,
++            x2,
++            flat[r0 * words_per_row : r1 * words_per_row].view(k, n_sub * low_bits // 32),
++            s.stats[:, r0:r1].contiguous(),
++            s.bits,
++            buf[: k * n_sub].view(k, n_sub),
++            s.group,
++        )
++        out[:, col + r0 : col + r1] = block
++
++
++def _tm_apply_blas(shards: list[TMShard], x2: torch.Tensor) -> torch.Tensor | None:
++    """Prefill-sized GEMM: decode the packed weight into an FP16 workspace and
++    run a dense tensor-core GEMM (knob VLLM_GGUF_TM_BLAS_MIN_M, 0 = off). At
++    250 W dense reaches about 80 TF where the packed kernel averages about 50."""
++    if any(s.kind != 0 for s in shards):
++        return None
++    buf = _blas_scratch(x2.device)
++    if buf is None or buf.numel() < x2.shape[1] * 32:
++        return None
++    out = torch.empty((x2.shape[0], sum(s.n for s in shards)), dtype=x2.dtype, device=x2.device)
++    col = 0
++    for s in shards:
++        _blas_into(out, col, s, x2, buf)
++        col += s.n
++    return out
++
++
+ def tm_apply(shards: list[TMShard], x: torch.Tensor) -> torch.Tensor:
+     x2 = x.reshape(-1, x.shape[-1]).contiguous()
+     if (
++        _BLAS_MIN_M
++        and x2.shape[0] >= _BLAS_MIN_M
++        and not torch.compiler.is_compiling()
++        and not torch.cuda.is_current_stream_capturing()
++    ):
++        y = _tm_apply_blas(shards, x2)
++        if y is not None:
++            return y.reshape(*x.shape[:-1], y.shape[-1])
++    if (
+         _DIRECT_CAT_MIN
+         and len(shards) > 1
+         and x2.shape[0] >= _DIRECT_CAT_MIN

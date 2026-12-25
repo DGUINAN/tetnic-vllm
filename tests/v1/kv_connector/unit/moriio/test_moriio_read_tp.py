@@ -350,6 +350,8 @@ def test_equal_tp_read_lands_every_byte(model, hma, tp, layouts, monkeypatch):
     _assert_released(_read_all(model, tp, tp, hma, layouts, monkeypatch), tp)
 
 
+
+
 @pytest.mark.parametrize("local_dp_rank", [0, 1])
 def test_dp2_tp2_read_uses_remote_dp1_and_releases_its_holders(
     local_dp_rank, monkeypatch
@@ -405,7 +407,6 @@ def test_dp2_tp2_read_uses_remote_dp1_and_releases_its_holders(
             consumer,
             {0: other_producers, 1: producers},
             "xgmi",
-            monkeypatch,
             dp_rank=local_dp_rank,
             session_keys=session_keys,
         )

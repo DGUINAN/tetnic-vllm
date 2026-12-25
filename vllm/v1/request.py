@@ -79,6 +79,7 @@ class Request:
         block_hasher: Callable[["Request"], list["BlockHash"]] | None = None,
         resumable: bool = False,
         session_id: str | None = None,
+        access_key_id: str | None = None,
         reasoning_ended: bool | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
         abort_immediately: bool = False,
@@ -195,6 +196,7 @@ class Request:
         self.last_sched_seq = 0
 
         self.spec_token_ids: list[int] = []
+        self.spec_k_level = 0  # SpecKController: index into VLLM_SPEC_K_LEVELS
         self.num_computed_tokens = 0
         self.cache_salt: str | None = cache_salt
 
@@ -212,6 +214,7 @@ class Request:
         # trace_headers
         self.trace_headers = trace_headers
         self.session_id = session_id
+        self.access_key_id = access_key_id
         self.kv_hints = kv_hints
 
         # True if this request is scheduled as a non-final prefill chunk.
@@ -221,6 +224,15 @@ class Request:
         # in the (sparse) prefix cache; 0 means none. Set at admission for
         # hybrid/Mamba models when a shared prefix is detected (Marconi-style).
         self.shared_prefix_boundary = 0
+        # tetnic (1Cat #1297 intent): a prompt position the chat front end
+        # expects the next turn to resume at (end of the last message); the
+        # scheduler uses it as the junction when no shared prefix is detected.
+        extra = (sampling_params.extra_args or {}) if sampling_params else {}
+        try:
+            self.requested_prefix_checkpoint = max(
+                int(extra.get("prefix_checkpoint", 0)), 0)
+        except (TypeError, ValueError):
+            self.requested_prefix_checkpoint = 0
         # DeepSeek-V4.1 only: SWA bounded replay. The request holds no
         # sliding-window KV below this position; 0 when nothing replays.
         self.replay_start = 0
@@ -285,6 +297,7 @@ class Request:
             block_hasher=block_hasher,
             resumable=request.resumable,
             session_id=request.session_id,
+            access_key_id=request.access_key_id,
             kv_hints=request.kv_hints,
             reasoning_ended=request.reasoning_ended,
             reasoning_parser_kwargs=request.reasoning_parser_kwargs,

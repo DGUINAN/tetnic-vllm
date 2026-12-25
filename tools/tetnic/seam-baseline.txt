@@ -1,0 +1,24 @@
+vllm._kv_core_C (module missing)  <- 5: vllm/v1/core/kv_core_pool.py, vllm/v1/core/kv_core_shadow.py, vllm/v1/core/kv_core_tables.py, vllm/v1/simple_kv_offload/transfer_table.py
+vllm.config.speculative.get_dflash_model_draft_tokens  <- 1: vllm/v1/attention/backends/_v100_main_compat.py
+vllm.cumem_allocator (module missing)  <- 1: vllm/device_allocator/cumem.py
+vllm.forward_context.CUDAGRAPH_VARIANT_LONG_CONTEXT  <- 1: vllm/v1/attention/backends/_v100_main_compat.py
+vllm.fs_io_C (module missing)  <- 3: vllm/v1/kv_offload/tiering/fs/io.py, vllm/v1/kv_offload/tiering/fs/manager.py
+vllm.spinloop (module missing)  <- 1: vllm/distributed/device_communicators/shm_broadcast.py
+vllm.third_party.deep_gemm (module missing)  <- 1: vllm/models/dots3_note/nvidia/vision.py
+vllm.third_party.flashmla.flash_mla_interface (module missing)  <- 1: vllm/v1/attention/ops/flashmla.py
+vllm.third_party.fmha_sm100.api (module missing)  <- 5: vllm/models/minimax_m3/nvidia/indexer_msa.py, vllm/models/minimax_m3/nvidia/msa_cutlass_sparse_decode.py
+vllm.third_party.fmha_sm100.nvfp4_kv (module missing)  <- 1: vllm/models/minimax_m3/nvidia/msa_cutlass_sparse_decode.py
+vllm.third_party.fmha_sm100.sparse (module missing)  <- 1: vllm/models/minimax_m3/nvidia/sparse_attention_msa.py
+vllm.third_party.tml_fa4 (module missing)  <- 1: vllm/models/inkling/nvidia/ops/fa4_rel_attention.py
+vllm.v1.attention.backends.ddtree_branch_triton (module missing)  <- 1: vllm/v1/attention/backends/flash_attn_v100.py
+vllm.v1.kv_offload.backpressure (module missing)  <- 1: vllm/v1/kv_offload/tiering/factory.py
+vllm.vllm_flash_attn.cute (module missing)  <- 3: vllm/model_executor/layers/attention/sparse_mla_mask.py, vllm/models/deepseek_v4/nvidia/ops/fused_indexer_q_cutedsl.py, vllm/models/inkling/nvidia/ops/fa4_rel_attention.py
+vllm.vllm_flash_attn.cute.interface (module missing)  <- 2: vllm/v1/attention/backends/flash_attn.py, vllm/v1/attention/backends/mla/flashattn_mla_sparse.py
+vllm.vllm_flash_attn.cute.seqlen_info (module missing)  <- 1: vllm/models/inkling/nvidia/ops/fa4_rel_attention.py
+vllm.vllm_flash_attn.cute.utils (module missing)  <- 2: vllm/v1/attention/backends/flash_attn.py
+vllm.vllm_flash_attn.layers.rotary (module missing)  <- 1: vllm/model_executor/layers/rotary_embedding/common.py
+vllm_omni.entrypoints.cli.main (module missing)  <- 1: vllm/entrypoints/cli/main.py
+vllm_xpu_kernels (module missing)  <- 1: vllm/device_allocator/xpumem.py
+vllm_xpu_kernels.flash_attn_interface (module missing)  <- 1: vllm/_xpu_ops.py
+vllm_xpu_kernels.fused_moe_interface (module missing)  <- 1: vllm/model_executor/layers/fused_moe/experts/xpu_moe.py
+vllm_xpu_kernels.rotary (module missing)  <- 1: vllm/_xpu_ops.py

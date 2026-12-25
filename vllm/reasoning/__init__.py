@@ -24,6 +24,10 @@ _REASONING_PARSERS_TO_REGISTER = {
         "deepseek_r1_reasoning_parser",  # filename
         "DeepSeekR1ReasoningParser",  # class_name
     ),
+    "lfm2": (
+        "lfm2_reasoning_parser",
+        "Lfm2ReasoningParser",
+    ),
     "deepseek_v3": (
         "deepseek_v3_reasoning_parser",
         "DeepSeekV3ReasoningParser",

@@ -160,3 +160,29 @@ class UVAOffloader(BaseOffloader):
             module.forward = forward
 
         return module
+
+
+def stage_tower_module_lists(tower: nn.Module, prefix: str = "") -> int:
+    """Tetnic: keep a multimodal tower's repeated blocks in pinned host RAM
+    and copy each block's weights to the device just before it runs.
+
+    Knob VLLM_MM_TOWER_STAGED=1 (read in ``_mark_tower_model``). Zero-copy
+    UVA makes every GEMM re-read its weights over PCIe (measured on a V100:
+    +1.3 s per 640x480 image); a per-block copy reads each weight once
+    (~0.07 s for a 0.86 GiB tower at ~12 GB/s). Only modules inside
+    ``nn.ModuleList``s are staged: those are called through their own
+    ``forward`` (the wrapper swaps in device weights there), whereas other
+    tower parts may be read directly (e.g. ``pos_embed.weight``) and stay
+    on the device. Peak extra device memory = one block.
+    """
+    staged = UVAOffloader(cpu_offload_max_bytes=1 << 62)
+    staged.uva_offloading = False  # per-forward copy path, not zero-copy
+    for name, child in tower.named_modules():
+        if isinstance(child, nn.ModuleList):
+            staged.wrap_modules(iter(child), prefix=f"{prefix}.{name}")
+    logger.info(
+        "MM tower %s: %s of weights staged in host RAM (per-block copy)",
+        prefix,
+        format_gib(staged.cpu_offload_bytes),
+    )
+    return staged.cpu_offload_bytes

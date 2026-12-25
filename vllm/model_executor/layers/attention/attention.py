@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -111,6 +112,7 @@ def _largest_kernel_block_within(
     kv_cache_spec: KVCacheSpec | None = None,
     divisor_of: int | None = None,
     layer_name: str | None = None,
+    multiple_of: int | None = None,
 ) -> int:
     """Largest supported kernel block size whose page fits in `page_budget`.
 
@@ -122,6 +124,11 @@ def _largest_kernel_block_within(
 
     With `divisor_of`, prefer the largest fitting block that divides it, so the
     page can be scaled to `divisor_of` by an integer ratio instead of padded.
+
+    tetnic: with `multiple_of` (the prefix match unit), prefer among those the
+    largest that is also a multiple of it: every prefix-cacheable group block
+    must be (kv_cache_utils), and a DFlash2 draft block of 800 next to a
+    3200-token hybrid block refused Marvin's prefix_match_unit=64 (640 fits).
     """
     from vllm.v1.attention.backend import MultipleOf
 
@@ -152,6 +159,10 @@ def _largest_kernel_block_within(
             for b in range(s.base, max_block_size + 1, s.base)
             if divisor_of % b == 0
         )
+        if multiple_of:
+            aligned = [b for b in dividing if b % multiple_of == 0]
+            if aligned:
+                return max(aligned)
         if dividing:
             return max(dividing)
     return max(fitting) if fitting else smallest
@@ -230,21 +241,38 @@ def _init_kv_cache_quant(
         # TODO (mgoin): kv cache dtype should be specified in the FP8
         # checkpoint config and become the "auto" behavior
         if layer.kv_cache_dtype == "fp8_e5m2":
-            # A compressed-tensors checkpoint stores fp8 KV scales only when it
-            # declares a kv_cache_scheme; weight-only ones declare none and must
-            # keep fp8_e5m2, the only fp8 KV dtype usable on Ampere.
-            from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
-                CompressedTensorsConfig,
-                CompressedTensorsKVCacheMethod,
+            # Ampere: e5m2 KV only with weight-only compressed-tensors (no
+            # kv_cache_scheme). SM70 FLASH_ATTN_V100: production pack is
+            # fp8 weights + e5m2 KV; use unit scales, not e4m3 checkpoint
+            # KV scales (1Cat V100 path).
+            backend = get_current_vllm_config().attention_config.backend
+            sm70_v100 = (
+                current_platform.is_cuda()
+                and current_platform.has_device_capability(70)
+                and not current_platform.has_device_capability(75)
+                and backend == AttentionBackendEnum.FLASH_ATTN_V100
             )
-
-            if not isinstance(quant_method, CompressedTensorsKVCacheMethod) or (
-                cast(CompressedTensorsConfig, quant_method.quant_config).kv_cache_scheme
-                is not None
-            ):
-                raise ValueError(
-                    "fp8_e5m2 kv-cache is not supported with fp8 checkpoints."
+            if sm70_v100:
+                layer._force_unit_fp8_e5m2_kv_scales = True
+                logger.info_once(
+                    "SM70 FLASH_ATTN_V100: fp8_e5m2 KV with fp8 checkpoint; "
+                    "unit scales (e5m2 range)."
                 )
+            else:
+                from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+                    CompressedTensorsConfig,
+                    CompressedTensorsKVCacheMethod,
+                )
+
+                if not isinstance(quant_method, CompressedTensorsKVCacheMethod) or (
+                    cast(
+                        CompressedTensorsConfig, quant_method.quant_config
+                    ).kv_cache_scheme
+                    is not None
+                ):
+                    raise ValueError(
+                        "fp8_e5m2 kv-cache is not supported with fp8 checkpoints."
+                    )
         # If quantization is enabled, we make "k_scale" and "v_scale"
         # parameters so that it can be loaded from the model checkpoint.
         # The k/v_scale will then be converted back to native float32
@@ -523,6 +551,8 @@ class Attention(nn.Module, AttentionLayerBase):
 
         # for attn backends supporting query quantization
         self.query_quant = None
+        # QuantFP8 here is e4m3. fp8_e5m2 KV is dequanted by FA-V100;
+        # attaching e4m3 query-quant then asserting e4m3-only killed Cycle 23.
         if (
             # A model whose fused QK-norm/RoPE kernel already emits the
             # quantized query (MiniMax-M3's DSpark draft) passes
@@ -530,7 +560,7 @@ class Attention(nn.Module, AttentionLayerBase):
             not query_pre_quantized
             and self.impl.supports_quant_query_input
             and (
-                self.kv_cache_dtype.startswith("fp8")
+                self.kv_cache_dtype in {"fp8", "fp8_e4m3"}
                 or self.kv_cache_dtype.startswith("nvfp4")
             )
             and not self.kv_cache_dtype.endswith("per_token_head")
@@ -747,6 +777,11 @@ class Attention(nn.Module, AttentionLayerBase):
                 kv_cache_spec,
                 divisor_of=divisor_of,
                 layer_name=self.layer_name,
+                multiple_of=(
+                    getattr(vllm_config.cache_config, "prefix_match_unit", None)
+                    if getattr(vllm_config.cache_config, "enable_prefix_caching", False)
+                    else None
+                ),
             )
             if self.is_draft_layer and shared_page is not None:
                 logger.info_once(
@@ -768,6 +803,10 @@ class Attention(nn.Module, AttentionLayerBase):
                     None if shared_page == sw_block_size * sw_per_token else shared_page
                 ),
             )
+            # tetnic: mark DFlash draft sliding-window layers too (see the
+            # full-attention branch below); DFlash2 drafters are windowed.
+            if getattr(self, "is_dflash_draft_attn", False):
+                spec = replace(spec, non_causal_multi_token_decode=True)
             spec_config = vllm_config.speculative_config
             if (
                 self.is_draft_layer
@@ -794,6 +833,14 @@ class Attention(nn.Module, AttentionLayerBase):
                 dtype=self.kv_cache_torch_dtype,
                 kv_quant_mode=quant_mode,
             )
+            # tetnic: DFlash draft layers run a non-causal multi-token decode.
+            # Same group marker DSpark sets on MLAAttentionSpec; without it,
+            # hybrid grouping cannot tell draft SWA/FA from the target and
+            # falls back to flagging every group (including Mamba), which zeros
+            # align-mode prefix hits. (our 3feb83c113; upstream #61452 dropped
+            # the field -- re-added as a FORMAT field on AttentionSpec.)
+            if getattr(self, "is_dflash_draft_attn", False):
+                spec = replace(spec, non_causal_multi_token_decode=True)
             return FullAttentionManager.layer_config(spec)
 
 

@@ -1123,9 +1123,15 @@ class precompiled_wheel_utils:
                             "vllm/_C_AVX2.abi3.so",
                             "vllm/_C_stable_libtorch.abi3.so",
                             "vllm/_moe_C_stable_libtorch.abi3.so",
+                            # Vendored 1Cat/FA-V100 SM70 production kernels
+                            # (csrc/sm70_prod; build-on-demand like
+                            # _gdn_chunk_sm70_C, wheel-shipped). Built by
+                            # csrc/sm70_prod/setup_sm70_prod.py on sm_70 boxes.
+                            "vllm/_sm70_prod_C.abi3.so",
                             "vllm/_flashmla_C.abi3.so",
                             "vllm/_flashmla_extension_C.abi3.so",
                             "vllm/_flashkda_C.abi3.so",
+                            "vllm/_strata_C.abi3.so",
                             "vllm/_sparse_flashmla_C.abi3.so",
                             "vllm/_deepselect_C.abi3.so",
                             "vllm/vllm_flash_attn/_vllm_fa2_C.abi3.so",
@@ -1586,6 +1592,18 @@ if _is_cuda():
             CMakeExtension(name="vllm._flashmla_extension_C", optional=True)
         )
         ext_modules.append(CMakeExtension(name="vllm._deepselect_C", optional=True))
+    if USE_PRECOMPILED_EXTENSIONS or (
+        CUDA_HOME and get_nvcc_cuda_version() >= Version("12.0")
+    ):
+        ext_modules.append(CMakeExtension(name="vllm._flashkda_C", optional=True))
+        # vendored Strata kernels (Flash-Next on sm86); cmake/strata.cmake decides
+        # whether the target archs include it, VLLM_STRATA=0 turns it off
+        ext_modules.append(CMakeExtension(name="vllm._strata_C", optional=True))
+    if envs.VLLM_USE_PRECOMPILED or (
+        CUDA_HOME and get_nvcc_cuda_version() >= Version("12.3")
+    ):
+        # DeepGEMM requires CUDA 12.3+ (SM90/SM100)
+        # Optional since it won't build on unsupported architectures
         ext_modules.append(CMakeExtension(name="vllm._deep_gemm_C", optional=True))
     ext_modules.append(CMakeExtension(name="vllm._flashkda_C", optional=True))
     # fmha_sm100 is a Python/CuTe-DSL package installed into vllm.third_party.
@@ -1600,6 +1618,8 @@ if _is_cpu():
         ext_modules.append(CMakeExtension(name="vllm._C"))
         ext_modules.append(CMakeExtension(name="vllm._C_AVX512"))
         ext_modules.append(CMakeExtension(name="vllm._C_AVX2"))
+        if os.environ.get("VLLM_CPU_BASELINE_TIER", "1") != "0":
+            ext_modules.append(CMakeExtension(name="vllm._C_BASE"))
     else:
         ext_modules.append(CMakeExtension(name="vllm._C"))
 
@@ -1611,9 +1631,13 @@ if _is_cpu():
         ext_modules.append(CMakeExtension(name="vllm._C_SVE256"))
         ext_modules.append(CMakeExtension(name="vllm._C_SVE128"))
 
-if _build_custom_ops() and (_is_cuda() or _is_hip()):
-    ext_modules.append(CMakeExtension(name="vllm._C_stable_libtorch"))
-    ext_modules.append(CMakeExtension(name="vllm._moe_C_stable_libtorch"))
+if _build_custom_ops():
+    if _is_hip():
+        # Only built when an Octave KV cache arch is targeted.
+        ext_modules.append(CMakeExtension(name="vllm._C", optional=True))
+    if _is_cuda() or _is_hip():
+        ext_modules.append(CMakeExtension(name="vllm._C_stable_libtorch"))
+        ext_modules.append(CMakeExtension(name="vllm._moe_C_stable_libtorch"))
 
 package_data = {
     "vllm": [

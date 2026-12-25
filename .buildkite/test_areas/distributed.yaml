@@ -1208,6 +1208,10 @@ steps:
   - vllm/entrypoints/cli/preload.py
   - vllm/preload/
   - vllm/model_executor/model_loader/ipc_weight_cache_loader.py
+  env:
+    VLLM_HOST_IP: "127.0.0.1"
+  - vllm/preload/
+  - vllm/model_executor/model_loader/ipc_weight_cache_loader.py
   - vllm/model_executor/model_loader/model_share_loader.py
   commands:
   # Mooncake ships in the CI image (hash-locked); verify, never install.

@@ -21,7 +21,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from ..base import LinearKernel
 
 
-@dataclass(slots=True)
+@dataclass
 class NvFp4LinearLayerConfig:
     """Configuration for an NVFP4 linear layer.
 

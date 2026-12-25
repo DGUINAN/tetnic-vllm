@@ -21,7 +21,7 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.config.model import RunnerOption
-from vllm.config.scheduler import SchedulerPolicy
+from vllm.config.scheduler import AdmissionPolicy, SchedulerPolicy
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalKwargsItem,
@@ -100,6 +100,8 @@ def create_scheduler(
     enable_prefill_hold: bool = False,
     prefill_hold_max_wait: float = 1.0,
     scheduling_policy: SchedulerPolicy = "fcfs",
+    admission_policy: AdmissionPolicy = "backfill",
+    admission_head_age_s: float = 2.0,
     diffusion_canvas_length: int | None = None,
     scheduler_cls: type[Scheduler] | None = None,
     lora_config: LoRAConfig | None = None,
@@ -167,6 +169,8 @@ def create_scheduler(
         # Ensure admission/preemption mechanics are deterministic
         watermark=0.0,
         policy=scheduling_policy,
+        admission_policy=admission_policy,
+        admission_head_age_s=admission_head_age_s,
     )
     # Cache config, optionally force APC
     cache_config = CacheConfig(
@@ -174,6 +178,12 @@ def create_scheduler(
         gpu_memory_utilization=0.9,
         cache_dtype="auto",
         enable_prefix_caching=enable_prefix_caching,
+        mamba_cache_mode=(
+            "align"
+            if mamba_layer_config
+            and mamba_layer_config.manager_config.params.enable_prefix_caching
+            else "none"
+        ),
     )
     kv_transfer_config = None
     if isinstance(use_kv_connector, MockKVConfig):

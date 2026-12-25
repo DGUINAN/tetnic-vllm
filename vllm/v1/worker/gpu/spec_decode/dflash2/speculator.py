@@ -274,6 +274,10 @@ class DFlash2Speculator(DFlashSpeculator):
         candidate_ids = candidate_ids.view(
             num_reqs, self.num_speculative_steps, self.top_k
         )
+        # tetnic: first_step_dump debug capture, relocated by Marvin 2026-11-21
+        # from _generate_draft where upstream refactored the block out of it in
+        # #67094; candidate_ids here is the reshaped (num_reqs, steps, top_k) tensor.
+        self._last_cand_row = candidate_ids[0, 0]  # first_step_dump (tetnic debug)
         scores = self._score_candidates(
             candidate_ids, unary_logits.view_as(candidate_ids), hidden_states
         )

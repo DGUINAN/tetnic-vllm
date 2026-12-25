@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
+import logging
 import os
 import queue
 import signal
@@ -50,6 +51,7 @@ from vllm.multimodal.cache import (
     engine_receiver_cache_from_config,
 )
 from vllm.outputs import RequestError
+from vllm.platforms.interface import round_prefix_cache_retention
 from vllm.tasks import POOLING_TASKS, SupportedTask
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
@@ -67,6 +69,7 @@ from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_planning import (
     finalize_extensible_kv_cache,
     get_global_kv_cache_groups,
+    get_pipeline_stages,
     plan_kv_cache,
     resolve_mamba_block_size,
 )
@@ -94,7 +97,6 @@ from vllm.v1.engine import (
     EngineCoreReadyResponse,
     EngineCoreRequest,
     EngineCoreRequestType,
-    EngineHealthState,
     FinishReason,
     KVCacheGroupMetadata,
     PauseMode,
@@ -242,13 +244,6 @@ class EngineCore:
             self.batch_queue = deque(maxlen=self.batch_queue_size)
         # Step awaiting prior outputs before sampling (see step_with_batch_queue).
         self.deferred_step: tuple[SchedulerOutput, Future[Any]] | None = None
-        # Not with DP, whose busy loop runs a dummy batch on idle steps.
-        parallel_config = vllm_config.parallel_config
-        self._pp_admission = (
-            self.batch_queue_size > 1
-            and parallel_config.pipeline_parallel_size > 1
-            and parallel_config.data_parallel_size == 1
-        )
 
         self.is_mm_encoder_only = vllm_config.is_mm_encoder_only
         self.is_pooling_model = vllm_config.model_config.runner_type == "pooling"
@@ -261,6 +256,7 @@ class EngineCore:
                 vllm_config.cache_config.prefix_caching_hash_algo
             )
             init_none_hash(caching_hash_fn)
+            self._tetnic_hash = (hash_block_size, caching_hash_fn)  # tetnic_list_blocks
 
             self.request_block_hasher = get_request_block_hasher(
                 hash_block_size,
@@ -277,6 +273,11 @@ class EngineCore:
         self.step_fn = (
             self.step if self.batch_queue is None else self.step_with_batch_queue
         )
+        # tetnic 2026-12-13: VLLM_ENGINE_STEP_TIMER=N prints, every N executed steps, where the engine loop's time goes
+        # (schedule / waiting for the model / update_from_output / rest of the step / loop time between steps). 0 = off.
+        self._step_timer_n = int(os.environ.get("VLLM_ENGINE_STEP_TIMER", "0"))
+        if self._step_timer_n > 0:
+            self._install_step_timer()
         scheduler_config = vllm_config.scheduler_config
         self.async_scheduling = scheduler_config.async_scheduling
         self.prefill_schedule_interval = scheduler_config.prefill_schedule_interval
@@ -286,6 +287,19 @@ class EngineCore:
         self.aborts_queue = queue.Queue[list[str]]()
 
         self._idle_state_callbacks: list[Callable] = []
+
+        # tetnic 2026-11-09: build + warm the Laya runner (all checkpoints) and its reserve now, before the server is
+        # ready. Lazily, the first laya op paid the load (2.7 s per checkpoint on amd5900) inside the engine, which
+        # does not step during a utility call. VLLM_TETNIC_LAYA_PRELOAD=0 restores the lazy behaviour.
+        if os.environ.get("VLLM_TETNIC_LAYA_RUNNER", "").strip() and \
+                os.environ.get("VLLM_TETNIC_LAYA_PRELOAD", "1") == "1":
+            try:
+                caps = self.tetnic_laya_capabilities()
+                logger.info("tetnic Laya preloaded: runner=%s model=%s checkpoints=%s load_ms=%s reserved_mib=%s",
+                            caps.get("runner"), caps.get("model"), caps.get("checkpoints"), caps.get("load_ms"),
+                            caps.get("reserved_mib"))
+            except Exception:  # noqa: BLE001 - Laya must never keep the engine from serving
+                logger.exception("tetnic Laya preload failed; laya ops will retry the load on first use")
 
         # Mark the startup heap as static so that it's ignored by GC.
         # Reduces pause times of oldest generation collections.
@@ -396,9 +410,20 @@ class EngineCore:
             scheduler_block_size,
             hash_block_size,
         )
-        for config in (scheduler_kv_cache_config, *worker_configs):
-            config.hash_block_size = hash_block_size
-            config.cache_hit_alignment_tokens = cache_hit_alignment_tokens
+        # Under a multiproc executor (TP>1) the workers rounded the retention
+        # interval to their block size in their own processes; redo it here so
+        # the scheduler validates the same value.
+        round_prefix_cache_retention(vllm_config.cache_config, scheduler_block_size)
+        retention = vllm_config.cache_config.prefix_cache_retention_interval
+        pipeline_stages = get_pipeline_stages(vllm_config, worker_configs)
+        # The scheduler's config is a deep copy taken before these are resolved,
+        # so set them there too: the KV connector's scheduler side reads the same
+        # fields as its workers.
+        for kv_cache_config in (*worker_configs, scheduler_kv_cache_config):
+            kv_cache_config.hash_block_size = hash_block_size
+            kv_cache_config.cache_hit_alignment_tokens = cache_hit_alignment_tokens
+            kv_cache_config.prefix_cache_retention_interval = retention
+            kv_cache_config.pipeline_stages = pipeline_stages
 
         self.model_executor.initialize_from_config(worker_configs)
         compilation_times = []
@@ -412,7 +437,8 @@ class EngineCore:
             if max_model_len != max_model_len_after:
                 self.collective_rpc("update_max_model_len", args=(max_model_len,))
             self.model_executor.extend_kv_cache(num_blocks)
-
+        # 12-08 merge: the SimpleCPUOffload block-count sync was removed upstream
+        # (offload sizing now comes from KVCacheConfig.pipeline_stages).
         kv_transfer_config = vllm_config.kv_transfer_config
         if (
             kv_transfer_config is not None
@@ -658,7 +684,6 @@ class EngineCore:
                 num_generation_tokens=details.num_generation_tokens,
                 num_encoder_inputs=details.num_encoder_inputs,
                 num_encoder_output_tokens=details.num_encoder_output_tokens,
-                scheduled_workload=details.scheduled_workload,
             )
         self._iteration_index = iteration_index + 1
         return iteration_details
@@ -695,6 +720,11 @@ class EngineCore:
         """Whether to defer prefills this step, to run them every Nth step.
         Overridden by the DP engine core to align across ranks."""
         interval = self.prefill_schedule_interval
+        ac = getattr(self.scheduler, "adaptive_chunk", None)
+        if ac is not None and ac.enabled and ac.decode_steps > 0:
+            # tetnic: decode-priority interleave (VLLM_ADAPTIVE_CHUNK_DECODE_STEPS); the scheduler defers prefill
+            # only while some running request decodes, so a lone prompt is never slowed.
+            interval = max(interval, ac.decode_steps + 1)
         return interval > 1 and self.num_executed_steps % interval != 0
 
     def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
@@ -729,26 +759,9 @@ class EngineCore:
 
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 
-    def _wait_for_new_request(self, batch_queue: deque) -> bool:
-        """PP, with a free batch slot: wait on the oldest batch, but return True
-        as soon as a request is added, to schedule it into the slot."""
-        return (
-            (self._pp_admission and self.deferred_step is None)
-            and len(batch_queue) < self.batch_queue_size
-            and self._handle_inputs_while_waiting(batch_queue[-1][0], stop_on_add=True)
-        )
-
     def _wait_for_output(self, future: Future[Any]) -> Any:
-        """Wait for a step's model output, meanwhile handling inputs if possible."""
-        self._handle_inputs_while_waiting(future)
+        """Block until a step's model output is ready."""
         return future.result()
-
-    def _handle_inputs_while_waiting(
-        self, future: Future[Any], stop_on_add: bool = False
-    ) -> bool:
-        """Handle inputs until the output is ready. Returns True if `stop_on_add`
-        and a request was added first."""
-        return False
 
     def post_step(self, model_executed: bool) -> None:
         # When using async scheduling we can't get draft token ids in advance,
@@ -785,7 +798,7 @@ class EngineCore:
 
         model_executed = False
         # Workers need a deferred step's sample_tokens() before the next step.
-        if self.deferred_step is None and self.scheduler.should_schedule():
+        if self.deferred_step is None and self.scheduler.has_requests():
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
@@ -824,7 +837,7 @@ class EngineCore:
                 # Add this step's future to the queue.
                 batch_queue.appendleft((future, scheduler_output, exec_future))
                 if len(batch_queue) < self.batch_queue_size and (
-                    model_executed or self.scheduler.should_schedule()
+                    model_executed or self.scheduler.has_requests()
                 ):
                     # Don't block on next worker response unless the queue is full
                     # or there are no more requests to schedule.
@@ -835,10 +848,6 @@ class EngineCore:
             # only be called when the scheduler contains requests or the queue
             # is non-empty.
             return None, False
-
-        if self._wait_for_new_request(batch_queue):
-            # Schedule the newly arrived request into the free slot.
-            return None, model_executed
 
         # Block until the next result is available.
         future, scheduler_output, exec_model_fut = batch_queue.pop()
@@ -948,6 +957,322 @@ class EngineCore:
             self.mm_receiver_cache.clear_cache()
 
         self.model_executor.reset_mm_cache()
+
+    def tetnic_scheduler(self, updates: dict | None = None) -> dict:
+        """Read or change the live adaptive-chunk settings (tetnic,
+        progress-reports/2026-10-02-adaptive-chunk-design.md). Every change
+        is logged. Unknown keys raise KeyError."""
+        settings = getattr(self.scheduler, "adaptive_chunk", None)
+        if settings is None:
+            return {"error": "scheduler has no adaptive chunk settings"}
+        if updates:
+            snap = settings.update(**updates)
+            logger.info("tetnic scheduler settings changed: %s -> %s", updates, snap)
+        return {
+            "settings": settings.snapshot(),
+            "stats": self.scheduler.adaptive_chunk_stats(),  # type: ignore[attr-defined]
+        }
+
+    # LIVE knobs owned by EngineCore (tetnic door admin API, vllm/entrypoints/tetnic_knobs.py LIVE_SPECS "core:").
+    # name -> (object getter, attribute, coercion, lower bound, live_down ceiling attribute or None)
+    _TETNIC_LIVE = {
+        "admission_headroom_steps": ("scheduler", "admission_headroom_steps", int, 0, None),
+        "max_num_active_seqs": ("scheduler", "max_num_active_reqs", int, 1, "max_num_running_reqs"),
+        "max_num_scheduled_tokens": ("scheduler", "max_num_scheduled_tokens", int, 1, "_tetnic_start_max_tokens"),
+        "long_prefill_token_threshold": ("scheduler_config", "long_prefill_token_threshold", int, 0, None),
+    }
+
+    def tetnic_live_get(self) -> dict:
+        """Current values of the EngineCore-owned LIVE knobs, plus the live_down ceilings."""
+        sched = self.scheduler
+        if not hasattr(sched, "_tetnic_start_max_tokens"):
+            sched._tetnic_start_max_tokens = getattr(sched, "max_num_scheduled_tokens", None)
+        out = {}
+        for key, (obj, attr, _, _, ceil) in self._TETNIC_LIVE.items():
+            target = sched if obj == "scheduler" else getattr(sched, "scheduler_config", None)
+            out[key] = {"value": getattr(target, attr, None),
+                        "ceiling": getattr(sched, ceil, None) if ceil else None}
+        out["logging_level"] = {"value": logging.getLevelName(logging.getLogger("vllm").getEffectiveLevel()),
+                                "ceiling": None}
+        return out
+
+    def tetnic_live_set(self, updates: dict) -> dict:
+        """Apply EngineCore-owned LIVE knobs between steps. All-or-nothing: every value is validated first; a
+        live_down knob may not exceed its start ceiling. Returns {key: {old, new}}. Every change is logged."""
+        sched = self.scheduler
+        if not hasattr(sched, "_tetnic_start_max_tokens"):
+            sched._tetnic_start_max_tokens = getattr(sched, "max_num_scheduled_tokens", None)
+        plan = []
+        for key, value in (updates or {}).items():
+            if key == "logging_level":
+                level = str(value).upper()
+                if level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
+                    raise ValueError(f"logging_level: {value!r} is not a log level")
+                plan.append((key, None, None, level))
+                continue
+            if key not in self._TETNIC_LIVE:
+                raise KeyError(f"{key!r} is not an EngineCore live knob")
+            obj, attr, conv, low, ceil = self._TETNIC_LIVE[key]
+            target = sched if obj == "scheduler" else getattr(sched, "scheduler_config", None)
+            if target is None or not hasattr(target, attr):
+                raise KeyError(f"{key!r}: this scheduler has no {attr}")
+            v = conv(value)
+            if v < low:
+                raise ValueError(f"{key}: {v} is below the minimum {low}")
+            cap = getattr(sched, ceil, None) if ceil else None
+            if cap is not None and v > cap:
+                raise ValueError(f"{key}: {v} exceeds the start value {cap}; raising it needs a restart")
+            plan.append((key, target, attr, v))
+        out = {}
+        for key, target, attr, v in plan:
+            if key == "logging_level":
+                lg = logging.getLogger("vllm")
+                out[key] = {"old": logging.getLevelName(lg.getEffectiveLevel()), "new": v}
+                lg.setLevel(v)
+            else:
+                out[key] = {"old": getattr(target, attr), "new": v}
+                setattr(target, attr, v)
+        if out:
+            logger.info("tetnic live knobs changed: %s", out)
+        return out
+
+    def tetnic_prefill_progress(self) -> dict:
+        """Prompt tokens computed so far for every request the scheduler holds
+        (tetnic, gitea #188): ``{request_id: [num_computed_tokens,
+        num_prompt_tokens, num_cached_tokens or -1]}``.
+
+        Like every utility it runs between engine steps, so the answer is up
+        to one step stale; on a box doing CPU prefill one step can take a
+        minute. Callers must read it as "at least this much" and judge a stall
+        over minutes, never from one reading."""
+        out = {}
+        for rid, r in self.scheduler.requests.items():
+            cached = getattr(r, "num_cached_tokens", None)
+            out[rid] = [
+                int(r.num_computed_tokens),
+                int(r.num_prompt_tokens),
+                -1 if cached is None or cached < 0 else int(cached),
+            ]
+        return out
+
+    def tetnic_list_blocks(self, token_ids: list[int]) -> dict:
+        """The KV-cache blocks the engine holds for a token prefix (tetnic token-block API, list step).
+
+        Chains the block hashes over full blocks of ``token_ids`` exactly as a request's block hasher does
+        (``hash_block_tokens`` over ``hash_block_size`` tokens, no multimodal / LoRA extra keys), then looks each
+        hash up in every KV cache group's block pool. Returns per block: index, hash and parent hash (hex), and the
+        physical block id held in each group (None on a miss); ``cached_prefix_blocks`` is how many leading blocks
+        are cached in every group (what a request with this prefix would hit). For a hybrid model (recurrent
+        groups) the rule is the engine's: attention groups hold blocks 0..L-1 and each recurrent group holds its
+        state at block L-1; extra keys ``hybrid``, ``group_kinds``, ``cached_prefix_blocks_by_group`` and
+        ``state_blocks``. No KV payload; read-only.
+        """
+        from vllm.v1.core.kv_cache_utils import hash_block_tokens  # noqa: PLC0415
+
+        hb = getattr(self, "_tetnic_hash", None)
+        if hb is None:
+            return {"error": "prefix caching is off: blocks have no hashes"}
+        size, fn = hb
+        managers = self.scheduler.kv_cache_manager.coordinator.single_type_managers
+        kinds = [m["kind"] for m in self.get_kv_cache_group_metadata()]
+        # Hybrid models: a recurrent ("mamba") group keeps its state only at the boundary block of a cached prefix, not
+        # at every block, so "every group holds every block" under-reports a prefix the engine does hit.
+        recurrent = [g for g, k in enumerate(kinds) if k == "mamba"]
+        blocks, prev, prefix, prefix_open = [], None, 0, True
+        for i in range(len(token_ids) // size):
+            toks = list(token_ids[i * size:(i + 1) * size])
+            h = hash_block_tokens(fn, prev, toks, None)
+            held = {}
+            for gid, mgr in enumerate(managers):
+                hit = mgr.block_pool.get_cached_block(h, [gid])
+                held[gid] = hit[0].block_id if hit else None
+            if not recurrent and prefix_open and all(v is not None for v in held.values()):
+                prefix += 1
+            elif not recurrent:
+                prefix_open = False
+            blocks.append({"index": i, "hash": bytes(h).hex(), "parent": bytes(prev).hex() if prev else None,
+                           "num_tokens": size, "blocks": held})
+            prev = h
+        out = {"block_size": size, "num_groups": len(managers), "cached_prefix_blocks": prefix,
+               "full_blocks": len(blocks), "blocks": blocks}
+        if recurrent:
+            # prefix = the longest L such that every other group holds blocks 0..L-1 and every recurrent group holds
+            # its state at block L-1 (what a request with this prefix hits).
+            others = [g for g in range(len(managers)) if g not in recurrent]
+            by_group = {}
+            for g in others:
+                n = 0
+                while n < len(blocks) and blocks[n]["blocks"][g] is not None:
+                    n += 1
+                by_group[g] = n
+            upper = min(by_group.values()) if by_group else len(blocks)
+            prefix = next((L for L in range(upper, 0, -1)
+                           if all(blocks[L - 1]["blocks"][g] is not None for g in recurrent)), 0)
+            out["cached_prefix_blocks"] = prefix
+            out["hybrid"] = True
+            out["group_kinds"] = kinds
+            out["cached_prefix_blocks_by_group"] = by_group
+            out["state_blocks"] = {g: [b["index"] for b in blocks if b["blocks"][g] is not None] for g in recurrent}
+        return out
+
+    def _tetnic_extract_legacy(self, token_ids: list[int]) -> dict:
+        """The cached prefix's KV blocks for a token prefix, with their KV payload (tetnic token-block API,
+        extract step): the list step's blocks that every group holds, read from every attention layer on the
+        worker. Single KV cache group (full attention) only for now."""
+        listed = self.tetnic_list_blocks(token_ids)
+        if "error" in listed:
+            return listed
+        if listed["num_groups"] != 1:
+            return {"error": "extract supports one KV cache group for now (hybrid models: next step)"}
+        n = listed["cached_prefix_blocks"]
+        blocks = listed["blocks"][:n]
+        ids = [b["blocks"]["0"] if "0" in b["blocks"] else b["blocks"][0] for b in blocks]
+        read = self.collective_rpc("tetnic_read_blocks", args=(ids,))[0]
+        return {"block_size": listed["block_size"], "blocks": blocks, "layers": read["layers"],
+                "payload": read["payload"]}
+
+    def _tetnic_insert_legacy(self, token_ids: list[int], num_blocks: int, layers: list, payload: bytes) -> dict:
+        """Make the engine hold the KV for a token prefix (tetnic token-block API, insert step): ``payload`` and
+        ``layers`` as tetnic_extract_blocks returned them, covering the first ``num_blocks`` full blocks of
+        ``token_ids`` (e.g. extracted from another engine or saved earlier). Allocates fresh blocks, writes the
+        payload into every attention layer on the worker, registers the blocks' hashes in the prefix cache and frees
+        them, so they sit in the cache as evictable cached blocks that a matching prompt hits. One KV cache group
+        only for now."""
+        from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id  # noqa: PLC0415
+
+        listed = self.tetnic_list_blocks(token_ids)
+        if "error" in listed:
+            return listed
+        if listed["num_groups"] != 1:
+            return {"error": "insert supports one KV cache group for now"}
+        hashes = [bytes.fromhex(b["hash"]) for b in listed["blocks"]]
+        if not 0 < num_blocks <= len(hashes):
+            return {"error": f"num_blocks {num_blocks}: the tokens have {len(hashes)} full blocks"}
+        pool = self.scheduler.kv_cache_manager.coordinator.single_type_managers[0].block_pool
+        if num_blocks > pool.get_num_free_blocks():
+            return {"error": f"need {num_blocks} free blocks, the pool has {pool.get_num_free_blocks()}"}
+        blocks = pool.get_new_blocks(num_blocks)
+        ids = [b.block_id for b in blocks]
+        written = self.collective_rpc("tetnic_write_blocks", args=(ids, layers, payload))[0]
+        for blk, h in zip(blocks, hashes[:num_blocks]):
+            pool._insert_block_hash(make_block_hash_with_group_id(h, 0), blk, num_tokens=listed["block_size"])
+        pool.free_blocks(reversed(blocks))  # cached and evictable; the prefix's head is evicted last
+        after = self.tetnic_list_blocks(token_ids)
+        return {"inserted_blocks": num_blocks, "block_ids": ids, "bytes_written": written,
+                "cached_prefix_blocks": after.get("cached_prefix_blocks")}
+
+    @staticmethod
+    def _tetnic_held(block: dict, g: int):
+        return block["blocks"].get(g, block["blocks"].get(str(g)))
+
+    def tetnic_extract_blocks(self, token_ids: list[int]) -> dict:
+        """The cached prefix's KV for a token prefix, with its payload (tetnic token-block API, extract step).
+
+        One KV cache group on a worker that has the older per-layer calls: the legacy payload (``layers`` is a list).
+        Everything else, hybrid models included: ``format`` 2, raw pages per group. A full-attention group
+        contributes its blocks 0..L-1; a recurrent (mamba / short-conv) group contributes the single state block at
+        L-1 (the only place it holds state), L = ``cached_prefix_blocks`` by the engine's own hit rule. ``layers`` is
+        then a dict (layout signature, groups, tensors): hand it back to insert unchanged, together with ``payload``
+        and ``num_blocks``. Two engines exchange payloads only when their signatures are equal (same model, same cache
+        layout)."""
+        listed = self.tetnic_list_blocks(token_ids)
+        if "error" in listed:
+            return listed
+        caps = self.collective_rpc("tetnic_kv_caps")[0]
+        if listed["num_groups"] == 1 and caps.get("legacy"):
+            return self._tetnic_extract_legacy(token_ids)
+        if not caps.get("pages"):
+            return {"error": "this worker has no token-block calls"}
+        n = listed["cached_prefix_blocks"]
+        if n == 0:
+            return {"error": "no cached prefix for these tokens"}
+        blocks = listed["blocks"][:n]
+        kinds = listed.get("group_kinds") or [m["kind"] for m in self.get_kv_cache_group_metadata()]
+        group_blocks = []
+        for g, kind in enumerate(kinds):
+            ids = [self._tetnic_held(blocks[-1], g)] if kind == "mamba" else [self._tetnic_held(b, g) for b in blocks]
+            if any(i is None for i in ids):
+                return {"error": f"group {g} ({kind}) does not hold the {n}-block prefix"}
+            group_blocks.append(ids)
+        read = self.collective_rpc("tetnic_read_pages", args=(group_blocks,))[0]
+        payload = read.pop("payload")
+        return {"format": 2, "block_size": listed["block_size"], "num_blocks": n, "blocks": blocks,
+                "group_kinds": kinds, "layers": read, "payload": payload}
+
+    def tetnic_insert_blocks(self, token_ids: list[int], num_blocks: int, layers: list | dict, payload: bytes) -> dict:
+        """Make the engine hold the KV for a token prefix (tetnic token-block API, insert step): ``layers`` and
+        ``payload`` exactly as tetnic_extract_blocks returned them, ``num_blocks`` its ``num_blocks`` (the first
+        full blocks of ``token_ids``). Legacy list payloads go to the single-group path. A format 2 payload: allocate
+        fresh blocks for every page the engine does not already cache, write them, register the prefix hashes the way
+        the engine does (attention blocks 0..L-1, a recurrent group's state under block L-1's hash) and free them, so
+        they sit in the prefix cache as evictable blocks that a matching prompt hits. Pages the engine already caches
+        are kept, not rewritten. Prefix caching must be on (the hashes come from the block hasher)."""
+        from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id  # noqa: PLC0415
+
+        if not isinstance(layers, dict):
+            return self._tetnic_insert_legacy(token_ids, num_blocks, layers, payload)
+        if layers.get("format") != 2:
+            return {"error": f"unknown payload format {layers.get('format')!r}"}
+        listed = self.tetnic_list_blocks(token_ids)
+        if "error" in listed:
+            return listed
+        hashes = [bytes.fromhex(b["hash"]) for b in listed["blocks"]]
+        if not 0 < num_blocks <= len(hashes):
+            return {"error": f"num_blocks {num_blocks}: the tokens have {len(hashes)} full blocks"}
+        managers = self.scheduler.kv_cache_manager.coordinator.single_type_managers
+        pool = managers[0].block_pool
+        if any(m.block_pool is not pool for m in managers):
+            return {"error": "KV cache groups do not share one block pool"}
+        kinds = listed.get("group_kinds") or [m["kind"] for m in self.get_kv_cache_group_metadata()]
+        size = listed["block_size"]
+
+        # which (group, prefix block) pages the payload carries, and which of them this engine still lacks
+        lists, need, have = [], [], []
+        for g, kind in enumerate(kinds):
+            positions = [num_blocks - 1] if kind == "mamba" else list(range(num_blocks))
+            lst = []
+            for pos in positions:
+                hit = pool.get_cached_block(hashes[pos], [g])
+                if hit:
+                    have.append(hit[0])
+                    lst.append(-1)
+                else:
+                    need.append((g, len(lst), pos))
+                    lst.append(-1)
+            lists.append(lst)
+        if have:
+            pool.touch(have)  # pin what is already cached so allocating below cannot evict it
+        if len(need) > pool.get_num_free_blocks():
+            pool.free_blocks(reversed(have))
+            return {"error": f"need {len(need)} free blocks, the pool has {pool.get_num_free_blocks()}"}
+        new = pool.get_new_blocks(len(need))
+        for blk, (g, i, _pos) in zip(new, need):
+            lists[g][i] = blk.block_id
+        try:
+            written = self.collective_rpc("tetnic_write_pages", args=(lists, layers["signature"], payload))[0]
+        except BaseException:
+            pool.free_blocks(reversed(new + have))  # unhashed: straight back to the free list
+            raise
+        for blk, (g, _i, pos) in zip(new, need):
+            pool._insert_block_hash(make_block_hash_with_group_id(hashes[pos], g), blk, num_tokens=size)
+        pool.free_blocks(reversed(new + have))  # cached and evictable; the prefix's head is evicted last
+        after = self.tetnic_list_blocks(token_ids)
+        return {"inserted_blocks": len(new), "kept_blocks": len(have), "bytes_written": written,
+                "cached_prefix_blocks": after.get("cached_prefix_blocks")}
+
+    def tetnic_laya_capabilities(self) -> dict:
+        """LayaCapabilities as data (vllm/v1/worker/tetnic_laya.py): model is True only with a real runner."""
+        from vllm.v1.worker import tetnic_laya  # noqa: PLC0415
+
+        return self.collective_rpc(tetnic_laya.worker_capabilities)[0]
+
+    def tetnic_laya_round(self, req: dict) -> dict:
+        """One Laya round (LayaRoute): runs here, between scheduler steps, so the engine does not step until it
+        returns; the worker borrows VRAM by the cheapest rungs only, runs the round, puts back exactly what it
+        lent. Refusals come back as {"ok": False, "code": busy | no_vram | too_slow | model_absent | bad_request}."""
+        from vllm.v1.worker import tetnic_laya  # noqa: PLC0415
+
+        return self.collective_rpc(tetnic_laya.worker_round, args=(req,))[0]
 
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
@@ -1323,6 +1648,7 @@ class EngineCore:
             lora_config.validate_prompt_logprobs(params)
 
         watermark_config = self.vllm_config.watermark_config
+        params = request.sampling_params
         # Greedy decoding and trace replay cannot be watermarked; leave their
         # flag as the frontend resolved it.
         if (
@@ -1379,8 +1705,6 @@ _INPUTS_HANDLED_DURING_STEP = (
 # While waiting for a step's output, how long to busy-poll for new inputs
 # before falling back to a blocking wait for the output.
 _INPUT_SPIN_DURATION_S = 1.0
-# With a free batch slot, how often to check for new requests after spinning.
-_INPUT_POLL_INTERVAL_S = 0.001
 
 
 class EngineCoreProc(EngineCore):
@@ -1859,21 +2183,6 @@ class EngineCoreProc(EngineCore):
     def _init_data_parallel(self, vllm_config: VllmConfig):
         pass
 
-    def check_health_generate(self) -> EngineHealthState:
-        """Health check served by the busy loop between steps.
-
-        A busy engine adds no GPU work; an idle one runs the forward probe.
-        """
-        if self.is_sleeping():
-            return EngineHealthState.SLEEPING
-        if self.has_work():
-            return EngineHealthState.BUSY
-        self._probe_forward()
-        return EngineHealthState.OK
-
-    def _probe_forward(self) -> None:
-        self.model_executor.probe_forward()
-
     def has_work(self) -> bool:
         """Returns true if the engine should be stepped."""
         return (
@@ -1972,11 +2281,63 @@ class EngineCoreProc(EngineCore):
             stats.iteration_records = records
             self.output_queue.put_nowait((0, EngineCoreOutputs(scheduler_stats=stats)))
 
+    def _install_step_timer(self) -> None:
+        acc = self._st = defaultdict(float)
+
+        def wrap(obj, name, key):
+            f = getattr(obj, name)
+
+            def timed(*a, **k):
+                t = time.perf_counter()
+                try:
+                    return f(*a, **k)
+                finally:
+                    acc[key] += time.perf_counter() - t
+
+            setattr(obj, name, timed)
+
+        wrap(self.scheduler, "schedule", "schedule")
+        wrap(self.scheduler, "update_from_output", "update")
+        wrap(self, "_wait_for_output", "wait_model")
+        wrap(self, "post_step", "post_step")
+        self._st_prev_end = None
+
+    def _step_timer_tick(self, t0: float, t1: float, model_executed: bool) -> None:
+        acc = self._st
+        if not model_executed:
+            self._st_prev_end = None
+            return
+        if self._st_prev_end is not None and t0 - self._st_prev_end < 1.0:
+            acc["between"] += t0 - self._st_prev_end
+            acc["n_between"] += 1
+        self._st_prev_end = t1
+        acc["step"] += t1 - t0
+        acc["n"] += 1
+        if acc["n"] >= self._step_timer_n:
+            n = acc["n"]
+            parts = {k: acc[k] / n * 1e3 for k in ("schedule", "wait_model", "update", "post_step")}
+            rest = acc["step"] / n * 1e3 - sum(parts.values())
+            logger.info("[engine steptimer] %d steps: engine step %.2f ms = schedule %.2f + wait for model %.2f + "
+                        "update_from_output %.2f + post_step %.2f + rest %.2f; loop between steps %.2f ms",
+                        n, acc["step"] / n * 1e3, parts["schedule"], parts["wait_model"], parts["update"],
+                        parts["post_step"], rest, acc["between"] / max(acc["n_between"], 1) * 1e3)
+            acc.clear()
+
     def _process_engine_step(self) -> bool:
         """Called only when there are unfinished local requests."""
         get_watch_dog().feed()
 
         # Step the engine core.
+        if self._step_timer_n > 0:
+            _t0 = time.perf_counter()
+            outputs, model_executed = self.step_fn()
+            for output in outputs.items() if outputs else ():
+                self.output_queue.put_nowait(output)
+            self.post_step(model_executed)
+            self._step_timer_tick(_t0, time.perf_counter(), model_executed)
+            if not model_executed and self.scheduler.has_requests():
+                time.sleep(0.001)
+            return model_executed
         outputs, model_executed = self.step_fn()
         # Put EngineCoreOutputs into the output queue.
         for output in outputs.items() if outputs else ():
@@ -2032,6 +2393,19 @@ class EngineCoreProc(EngineCore):
                     len(aborted_reqs),
                 )
                 self._send_abort_outputs(aborted_reqs)
+            else:
+                num_requests = self.scheduler.get_num_unfinished_requests()
+                if num_requests > 0:
+                    logger.info(
+                        "[shutdown] EngineCore: draining in-flight requests "
+                        "count=%d timeout=%ds",
+                        num_requests,
+                        shutdown_timeout,
+                    )
+
+            self.shutdown_state = EngineShutdownState.SHUTTING_DOWN
+            if (ec_connector := self.scheduler.get_ec_connector()) is not None:
+                ec_connector.request_shutdown()
 
         # Exit when no work remaining
         if not self.has_work():
@@ -2043,10 +2417,9 @@ class EngineCoreProc(EngineCore):
 
         return True
 
-    def _handle_inputs_while_waiting(
-        self, future: Future[Any], stop_on_add: bool = False
-    ) -> bool:
-        """Handle new requests and aborts while waiting for a step's output."""
+    def _wait_for_output(self, future: Future[Any]) -> Any:
+        """Wait for a step's model output, meanwhile handling new requests and
+        aborts as they arrive."""
         poll: Callable[[], bool] | None = getattr(future, "poll", None)
         wait_briefly: Callable[[Sized, float], None] | None = getattr(
             future, "wait_briefly", None
@@ -2060,23 +2433,18 @@ class EngineCoreProc(EngineCore):
                     # Some kinds of request must wait until the step completes.
                     if req[0] in _INPUTS_HANDLED_DURING_STEP:
                         self._handle_client_request(*req)
-                        if stop_on_add and req[0] == EngineCoreRequestType.ADD:
-                            return True
                     else:
                         self._deferred_inputs.append(req)
                 elif time.monotonic() < spin_deadline:
                     # Spin on something cheaper than poll(), to leave the GIL
                     # free more of the time for the input and output threads.
                     wait_briefly(pending_inputs, spin_deadline)
-                elif stop_on_add:
-                    # A new request could use the free batch slot, so keep
-                    # checking, but without holding the GIL.
-                    time.sleep(_INPUT_POLL_INTERVAL_S)
                 else:
                     # Long-running step: stop busy-looping and block until the
                     # output arrives. Later inputs are handled after the step.
                     break
-        return False
+
+        return future.result()
 
     def _handle_client_request(
         self, request_type: EngineCoreRequestType, request: Any
@@ -2893,13 +3261,6 @@ class DPEngineCoreProc(EngineCoreProc):
             self.enable_fault_tolerance and self.ft_sentinel.coordinator_disabled
         ):
             self.engines_running = True
-
-    def _probe_forward(self) -> None:
-        """Liveness only: the reply proves the busy loop is not wedged.
-
-        A dummy batch here would run outside the DP wave and could deadlock
-        against a peer's wave collectives.
-        """
 
     def barrier(self):
         """Blocking barrier on the DP process group (test-only utility)."""

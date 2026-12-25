@@ -26,8 +26,10 @@ if TYPE_CHECKING:
     VLLM_CHAT_TEMPLATE_RENDER_TIMEOUT: float = 30.0
     VLLM_POOLING_PREPROCESSING_TIMEOUT_S: float = 0.0
     VLLM_CHAT_TEMPLATE_FUEL: int = 500000
+    VLLM_MERGE_SYSTEM_MESSAGES: bool = True
     VLLM_API_KEY: str | None = None
     VLLM_DEBUG_LOG_API_SERVER_RESPONSE: bool = False
+    VLLM_GREEDY_NEUTRAL_PENALTIES: bool = True
     S3_ACCESS_KEY_ID: str | None = None
     S3_SECRET_ACCESS_KEY: str | None = None
     S3_ENDPOINT_URL: str | None = None
@@ -44,7 +46,10 @@ if TYPE_CHECKING:
     VLLM_DO_NOT_TRACK: bool = False
     VLLM_USAGE_SOURCE: str = "production"
     VLLM_CONFIGURE_LOGGING: bool = True
+    VLLM_PREFIX_TOKENIZE_CACHE: bool = True
     VLLM_LOGGING_LEVEL: str = "INFO"
+    VLLM_GRAPH_RESERVE_RESET_PEAK: bool = False
+    VLLM_PREFILL_GRAPH_RESERVE: bool = False
     VLLM_LOGGING_PREFIX: str = ""
     VLLM_LOGGING_STREAM: str = "ext://sys.stdout"
     VLLM_LOGGING_CONFIG_PATH: str | None = None
@@ -60,6 +65,10 @@ if TYPE_CHECKING:
     VLLM_CPU_NUM_OF_RESERVED_CPU: int | None = None
     VLLM_CPU_CI_ENV: bool = False
     VLLM_CPU_ATTN_SPLIT_KV: bool = True
+    # Pin of the x86 kernel library tier: auto (default) keeps the
+    # detected-flag pick; avx512/avx2/base force that tier (startup
+    # refuses, with a clear error, if the CPU lacks the flag layer).
+    VLLM_CPU_KERNEL_TIER: str = "auto"
     VLLM_ZENTORCH_WEIGHT_PREPACK: bool = True
     VLLM_CPU_INT4_W4A8: bool = True
     VLLM_XLA_CACHE_PATH: str = os.path.join(VLLM_CACHE_ROOT, "xla_cache")
@@ -369,6 +378,92 @@ if TYPE_CHECKING:
     VLLM_GPU_NIC_PCIE_MAPPING: str = ""
     VLLM_NIC_SELECTION_VARS: str = ""
     VLLM_ENABLE_HPC_OPS: bool = False
+    VLLM_SM70_DFLASH2_FUSED_SMALLQ_METADATA: bool = False
+    VLLM_SM70_DFLASH2_GROUPED_SMALLQ_METADATA: bool = False
+    VLLM_SM70_PROFILE_TRACE: bool = False
+    VLLM_FLASH_V100_FA2_D256_PREFILL: bool = True
+    VLLM_FLASH_V100_INT4_BRIDGE_MIN_Q: int = 64
+    VLLM_FLASH_V100_BRIDGE_KV_PAD: bool = True
+    VLLM_FLASH_V100_BRIDGE_KV_PAD_MIN_Q: int = 512
+    # tetnic knobs parsed at their read sites (see the dict entries below).
+    VLLM_ADMISSION_HEADROOM_STEPS: str = "0"
+    VLLM_CUSTOM_AR_GRAPH_COPY: str = "0"
+    VLLM_FLASH_V100_BM32_PREFILL: str = "1"
+    VLLM_GDN_FUSED_COMMIT: str = "0"
+    VLLM_KV_CORE: str = "0"
+    VLLM_KV_CORE_TABLES: str = "0"
+    VLLM_KV_CORE_CHECK: str = "0"
+    VLLM_KV_CORE_TABLES_CHECK: str = "0"
+    VLLM_KV_CORE_LOOKUP_CHECK: str = "0"
+    VLLM_KV_HOST_CORE: str = "0"
+    VLLM_KV_HOST_DRAFT: str = "0"
+    VLLM_KV_HOST_DRAFT_FRACTION: str = ""
+    VLLM_KV_HOST_MODE: str = "eager"
+    VLLM_KV_HOST_PIN: str = "auto"
+    VLLM_KV_HOST_PREEMPT_FLUSH: str = "1"
+    VLLM_KV_HOST_PREEMPT_SNAPSHOT: str = "async"
+    VLLM_KV_HOST_STREAM_PRIORITY: str = "low"
+    VLLM_KV_SWA_SHARED_CHUNK: str = "0"
+    VLLM_SM70_COMPILE_RESIDUAL_GRAPH: str = ""
+    VLLM_SM70_CUDAGRAPH_SIZES: str = ""
+    VLLM_SM70_DFLASH2_LM_HEAD_FP8: str = "0"
+    VLLM_SM70_FLASHQLA_GDN: str = "0"
+    VLLM_SM70_FP8_DENSE_PREFILL_MIN_M: str = "1024"
+    VLLM_SM70_FP8_TURBOMIND: str = "1"
+    VLLM_SM70_GDN_CHUNK_H: str = "0"
+    VLLM_SM70_GDN_CHUNK_O: str = "0"
+    VLLM_STRICT_QUANT_LOAD: str = "1"
+    VLLM_SM70_LM_HEAD_FP8: str = "0"
+    VLLM_SM70_PREFILL_79T: str = "0"
+    VLLM_SM70_PREFILL_ATTN: str = "splitd"
+    VLLM_SM70_PREFILL_ATTN_MAX_KV: int = 196608
+    VLLM_SM70_PREFILL_ATTN_V3: bool = False
+    VLLM_FP8_BRIDGE_SEGMENT: int = 0
+    VLLM_ADAPTIVE_CHUNK: str = "0"
+    VLLM_ADAPTIVE_CHUNK_ALONE: int = 0
+    VLLM_ADAPTIVE_CHUNK_BUSY: int = 1648
+    VLLM_ADAPTIVE_CHUNK_BUSY_MIN: int = 1
+    VLLM_ADAPTIVE_CHUNK_STALL_S: float = 0.0
+    VLLM_PREEMPT_POLICY: str = "vllm"
+    VLLM_PREEMPT_MIN_STEPS: int = 32
+    VLLM_PREEMPT_CACHED_WEIGHT: float = 0.1
+    VLLM_SM70_FP8_PREFILL_CUTLASS: str = "1"
+    VLLM_SPEC_BLOCK_DROP: str = "auto"
+    VLLM_FLASH_V100_PREFILL_CONTIG_DENSE: bool = True
+    VLLM_FLASH_V100_PREFILL_CONTIG_DENSE_ALLOW_COPY: bool = False
+    VLLM_FLASH_V100_PREFILL_CONTIG_DENSE_MIN_Q: int = 1536
+    VLLM_FLASH_V100_PREFILL_CONTIG_DENSE_MIN_KV: int = 8192
+    VLLM_FLASH_V100_PREFILL_GATHER_DENSE: bool = True
+    VLLM_FLASH_V100_PREFILL_GATHER_DENSE_MIN_Q: int = 4096
+    VLLM_FLASH_V100_PREFILL_GATHER_DENSE_MIN_KV: int = 8192
+    VLLM_FLASH_V100_PREFILL_DENSE_SPLITKV3: bool = True
+    VLLM_FLASH_V100_PREFILL_DENSE_SPLITKV3_MIN_KV: int = 32768
+    VLLM_FLASH_V100_PREFILL_DENSE_SPLITKV3_Q8000_EXPERIMENTAL: bool = False
+    VLLM_FLASH_V100_PREFILL_D256_GQA_ARCH_128K_EXPERIMENTAL: bool = True
+    VLLM_FLASH_V100_PREFILL_SPLIT_KV: bool = False
+    VLLM_FLASH_V100_PREFILL_SPLIT_KV_TOKENS: int = 32768
+    VLLM_FLASH_V100_PREFILL_SPLIT_KV_MIN_Q: int = 1
+    VLLM_FLASH_V100_PREFILL_SPLIT_KV_MAX_Q: int = 2048
+    VLLM_FLASH_V100_PREFILL_SPLIT_KV_MIN_KV: int = 32768
+    VLLM_FLASH_V100_BFLA_PREFILL: bool = False
+    VLLM_FLASH_V100_BFLA_MIN_Q: int = 4096
+    VLLM_FLASH_V100_BFLA_MIN_KV: int = 32768
+    VLLM_FLASH_V100_BFLA_MASK_BLOCK_N: int = 256
+    VLLM_FLASH_V100_BFLA_KEEP_MASS: float = 0.99
+    VLLM_FLASH_V100_BFLA_KEEP_RATIO: float = 0.0
+    VLLM_FLASH_V100_BFLA_MIN_KEEP_BLOCKS: int = 0
+    VLLM_FLASH_V100_BFLA_THRESHOLD: float = 999.0
+    VLLM_FLASH_V100_BFLA_LOCAL_BLOCKS: int = 8
+    VLLM_FLASH_V100_BFLA_POOL: str = "flat64"
+    VLLM_FLASH_V100_BFLA_SPEC_STRIDE: int = 0
+    VLLM_FLASH_V100_BFLA_SPEC_PROB: float = 0.0
+    VLLM_FLASH_V100_BFLA_SPEC_SEED: int = 1
+    VLLM_FLASH_V100_PREFILL_CHUNK_PROFILE: bool = False
+    VLLM_FLASH_V100_DECODE_PARTITION_SIZE: str | None = None
+    VLLM_FLASH_V100_DFLASH2_GROUPED_VERIFY: bool = True
+    VLLM_FLASH_V100_DFLASH2_GROUPED_VERIFY_MIN_MODEL_LEN: int = 32768
+    VLLM_FLASH_V100_E4M3_BATCH_XQA: bool = True
+    VLLM_FLASH_V100_XQA_BATCH_CONTEXT_ROUTING: bool = True
     VLLM_REQUEST_BODY_LOG_LEVEL: str = "DEBUG"
     VLLM_TEST_FORCE_LOAD_FORMAT: str = "dummy"
     VLLM_MOE_ROUTING_SIMULATION_STRATEGY: str = ""
@@ -878,6 +973,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DEBUG_LOG_API_SERVER_RESPONSE": lambda: (
         os.environ.get("VLLM_DEBUG_LOG_API_SERVER_RESPONSE", "False").lower() == "true"
     ),
+    # 1Cat #1564: neutralize server-default penalties for greedy (temp<1e-5)
+    # requests in the OpenAI protocol layer (default on; 0 = old behavior).
+    "VLLM_GREEDY_NEUTRAL_PENALTIES": lambda: (
+        os.environ.get("VLLM_GREEDY_NEUTRAL_PENALTIES", "1").strip().lower() in ("1", "true")
+    ),
     # S3 access information, used for tensorizer to load model from S3
     "S3_ACCESS_KEY_ID": lambda: os.environ.get("S3_ACCESS_KEY_ID", None),
     "S3_SECRET_ACCESS_KEY": lambda: os.environ.get("S3_SECRET_ACCESS_KEY", None),
@@ -919,6 +1019,40 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.getenv("VLLM_CONFIGURE_LOGGING", "1"))
     ),
     "VLLM_LOGGING_CONFIG_PATH": lambda: os.getenv("VLLM_LOGGING_CONFIG_PATH"),
+    # Renderer tokenizer-prefix cache: 1 (default) on; 0 disables and
+    # every prompt is fully re-encoded.
+    "VLLM_PREFIX_TOKENIZE_CACHE": lambda: (
+        os.getenv("VLLM_PREFIX_TOKENIZE_CACHE", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    ),
+    # Merge later system messages into the first if the template rejects
+    # them (blank line between, order kept): 1 (default) on; 0 disables,
+    # old pass-through where the template decides.
+    "VLLM_MERGE_SYSTEM_MESSAGES": lambda: (
+        os.getenv("VLLM_MERGE_SYSTEM_MESSAGES", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    ),
+    # Gates the pre-LM peak-stats reset in profile_run (default 0 = no
+    # reset, the base behavior): 1 resets the process peak to current
+    # allocation before the LM profiling pass, so the recorded LM scratch
+    # is measured from a clean baseline; 0 leaves the running peak
+    # unreset, recording a safe upper bound instead.
+    # WARNING: 1 also DROPS the encoder profile peak from the stored
+    # value, so encoder scratch (e.g. mmproj) is excluded from the KV
+    # profile -> OOM risk if encoder activation returns later on a real
+    # batch. MEASUREMENT ONLY; keep 0 in deployments.
+    "VLLM_GRAPH_RESERVE_RESET_PEAK": lambda: (
+        os.getenv("VLLM_GRAPH_RESERVE_RESET_PEAK", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    ),
+    # Profile-driven CUDA-graph pool reserve on the estimator-off path
+    # (default 0 = inactive). 1 makes determine_available_memory reserve
+    # the profiled LM activation peak for prefill-size graph pools before
+    # sizing the KV cache; the ai-1 measurement window gates its ON uses.
+    "VLLM_PREFILL_GRAPH_RESERVE": lambda: (
+        os.getenv("VLLM_PREFILL_GRAPH_RESERVE", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    ),
     # this is used for configuring the default logging level
     "VLLM_LOGGING_LEVEL": lambda: os.getenv("VLLM_LOGGING_LEVEL", "INFO").upper(),
     # this is used for configuring the default logging stream
@@ -978,6 +1112,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (CPU backend only) whether to enable attention spilt KV.
     "VLLM_CPU_ATTN_SPLIT_KV": lambda: bool(
         int(os.getenv("VLLM_CPU_ATTN_SPLIT_KV", "1"))
+    ),
+    # Pin of the x86 kernel library tier: "auto" (default) keeps today's
+    # detected-flag selection -- AVX512 (the full vllm._C build when
+    # AVX512_BF16 is present), else AVX2, else the x86-64 --baseline.
+    # "avx512" / "avx2" / "base" force that tier; a forced tier the CPU
+    # cannot run is refused at startup with a clear error naming the
+    # missing flag (never a SIGILL later). No effect on non-x86 archs.
+    "VLLM_CPU_KERNEL_TIER": lambda: (
+        os.getenv("VLLM_CPU_KERNEL_TIER", "auto").strip().lower()
     ),
     # (Zen CPU backend) eagerly prepack weights into ZenDNN blocked layout
     # at model load time. Eliminates per-inference layout conversion overhead.
@@ -2568,6 +2711,274 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SKIP_VERSION_SUFFIX": lambda: bool(
         int(os.getenv("VLLM_SKIP_VERSION_SUFFIX", "0"))
     ),
+
+    # --- graft: 1Cat FLASH_ATTN_V100 env vars ---
+    "VLLM_FLASH_V100_BFLA_KEEP_MASS": lambda: float(
+        os.getenv("VLLM_FLASH_V100_BFLA_KEEP_MASS", "0.99")
+    ),
+    "VLLM_FLASH_V100_BFLA_KEEP_RATIO": lambda: float(
+        os.getenv("VLLM_FLASH_V100_BFLA_KEEP_RATIO", "0.0")
+    ),
+    "VLLM_FLASH_V100_BFLA_LOCAL_BLOCKS": lambda: int(
+        os.getenv("VLLM_FLASH_V100_BFLA_LOCAL_BLOCKS", "8")
+    ),
+    "VLLM_FLASH_V100_BFLA_MASK_BLOCK_N": lambda: int(
+        os.getenv("VLLM_FLASH_V100_BFLA_MASK_BLOCK_N", "256")
+    ),
+    "VLLM_FLASH_V100_BFLA_MIN_KEEP_BLOCKS": lambda: int(
+        os.getenv("VLLM_FLASH_V100_BFLA_MIN_KEEP_BLOCKS", "0")
+    ),
+    "VLLM_FLASH_V100_BFLA_MIN_KV": lambda: int(
+        os.getenv("VLLM_FLASH_V100_BFLA_MIN_KV", "32768")
+    ),
+    "VLLM_FLASH_V100_BFLA_MIN_Q": lambda: int(
+        os.getenv("VLLM_FLASH_V100_BFLA_MIN_Q", "4096")
+    ),
+    "VLLM_FLASH_V100_BFLA_POOL": lambda: os.getenv(
+        "VLLM_FLASH_V100_BFLA_POOL", "flat64"
+    ),
+    "VLLM_FLASH_V100_BFLA_PREFILL": lambda: bool(
+        int(os.getenv("VLLM_FLASH_V100_BFLA_PREFILL", "0"))
+    ),
+    "VLLM_FLASH_V100_BFLA_SPEC_PROB": lambda: float(
+        os.getenv("VLLM_FLASH_V100_BFLA_SPEC_PROB", "0")
+    ),
+    "VLLM_FLASH_V100_BFLA_SPEC_SEED": lambda: int(
+        os.getenv("VLLM_FLASH_V100_BFLA_SPEC_SEED", "1")
+    ),
+    "VLLM_FLASH_V100_BFLA_SPEC_STRIDE": lambda: int(
+        os.getenv("VLLM_FLASH_V100_BFLA_SPEC_STRIDE", "0")
+    ),
+    "VLLM_FLASH_V100_BFLA_THRESHOLD": lambda: float(
+        os.getenv("VLLM_FLASH_V100_BFLA_THRESHOLD", "999")
+    ),
+    "VLLM_FLASH_V100_DECODE_PARTITION_SIZE": lambda: os.getenv(
+        "VLLM_FLASH_V100_DECODE_PARTITION_SIZE"
+    ),
+    "VLLM_FLASH_V100_DFLASH2_GROUPED_VERIFY": lambda: bool(
+        int(os.getenv("VLLM_FLASH_V100_DFLASH2_GROUPED_VERIFY", "1"))
+    ),
+    "VLLM_FLASH_V100_DFLASH2_GROUPED_VERIFY_MIN_MODEL_LEN": lambda: int(
+        os.getenv("VLLM_FLASH_V100_DFLASH2_GROUPED_VERIFY_MIN_MODEL_LEN", "32768")
+    ),
+    "VLLM_FLASH_V100_E4M3_BATCH_XQA": lambda: bool(
+        int(os.getenv("VLLM_FLASH_V100_E4M3_BATCH_XQA", "1"))
+    ),
+    "VLLM_FLASH_V100_FA2_D256_PREFILL": lambda: bool(
+        int(os.getenv("VLLM_FLASH_V100_FA2_D256_PREFILL", "1"))
+    ),
+    # INT4 per-token-head KV on FLASH_ATTN_V100: query rows at least this
+    # long prefill through the FP16 bridge + tetnic dense kernel; shorter rows
+    # (decode, spec verify) use the Triton INT4 kernel. 0 = Triton only.
+    "VLLM_FLASH_V100_INT4_BRIDGE_MIN_Q": lambda: int(
+        os.getenv("VLLM_FLASH_V100_INT4_BRIDGE_MIN_Q", "64")
+    ),
+    # tetnic: FP8-bridge prefix chunks of any shape (tail chunks) run dense
+    # Split-D via exact Q/KV padding instead of falling back to paged BM32.
+    "VLLM_FLASH_V100_BRIDGE_KV_PAD": lambda: bool(
+        int(os.getenv("VLLM_FLASH_V100_BRIDGE_KV_PAD", "1"))
+    ),
+    # Shorter tails stay on BM32 (padding to 1024 query rows costs more; bench
+    # tests_lab/test_bridge_kv_pad.py: break-even ~450 at 27k context).
+    "VLLM_FLASH_V100_BRIDGE_KV_PAD_MIN_Q": lambda: int(
+        os.getenv("VLLM_FLASH_V100_BRIDGE_KV_PAD_MIN_Q", "512")
+    ),
+    # tetnic launch knobs (launch-fp8-dflash2-prod.sh). Registered so vLLM
+    # does not warn; each is parsed where it is read, with the same default.
+    # v1/core/sched/scheduler.py: admission headroom in decode steps
+    "VLLM_ADMISSION_HEADROOM_STEPS": lambda: os.getenv(
+        "VLLM_ADMISSION_HEADROOM_STEPS", "0"
+    ),
+    # custom_all_reduce.py: graphs copy into the pre-registered IPC buffer
+    "VLLM_CUSTOM_AR_GRAPH_COPY": lambda: os.getenv("VLLM_CUSTOM_AR_GRAPH_COPY", "0"),
+    # flash_attn_v100.py: post-bridge prefill on BM32 (0 = Split-D)
+    "VLLM_FLASH_V100_BM32_PREFILL": lambda: os.getenv(
+        "VLLM_FLASH_V100_BM32_PREFILL", "1"
+    ),
+    # gdn/recover_state.py: fused GDN state commit
+    "VLLM_GDN_FUSED_COMMIT": lambda: os.getenv("VLLM_GDN_FUSED_COMMIT", "0"),
+    # kv_core_pool.py: C++ KV page pool
+    "VLLM_KV_CORE": lambda: os.getenv("VLLM_KV_CORE", "0"),
+    # kv_core_tables.py: C++ block tables
+    "VLLM_KV_CORE_TABLES": lambda: os.getenv("VLLM_KV_CORE_TABLES", "0"),
+    # kv_core_shadow.py: lab-only shadow checkers (live parity vs Python oracles)
+    "VLLM_KV_CORE_CHECK": lambda: os.getenv("VLLM_KV_CORE_CHECK", "0"),
+    "VLLM_KV_CORE_TABLES_CHECK": lambda: os.getenv("VLLM_KV_CORE_TABLES_CHECK", "0"),
+    "VLLM_KV_CORE_LOOKUP_CHECK": lambda: os.getenv("VLLM_KV_CORE_LOOKUP_CHECK", "0"),
+    # simple_kv_offload/transfer_table.py: C++ host-tier transfer table
+    "VLLM_KV_HOST_CORE": lambda: os.getenv("VLLM_KV_HOST_CORE", "0"),
+    # simple_kv_offload/host_settings.py: draft KV in the host tier
+    "VLLM_KV_HOST_DRAFT": lambda: os.getenv("VLLM_KV_HOST_DRAFT", "0"),
+    # host_settings.py: host-tier share for draft KV ('' / auto)
+    "VLLM_KV_HOST_DRAFT_FRACTION": lambda: os.getenv("VLLM_KV_HOST_DRAFT_FRACTION", ""),
+    # host_settings.py: host-tier mode
+    "VLLM_KV_HOST_MODE": lambda: os.getenv("VLLM_KV_HOST_MODE", "eager"),
+    # host_settings.py: pinned host memory
+    "VLLM_KV_HOST_PIN": lambda: os.getenv("VLLM_KV_HOST_PIN", "auto"),
+    # host_settings.py: wait for in-flight host transfers on preemption steps
+    "VLLM_KV_HOST_PREEMPT_FLUSH": lambda: os.getenv("VLLM_KV_HOST_PREEMPT_FLUSH", "1"),
+    # host_settings.py: preempted request's pages to host (async/sync/off)
+    "VLLM_KV_HOST_PREEMPT_SNAPSHOT": lambda: os.getenv(
+        "VLLM_KV_HOST_PREEMPT_SNAPSHOT", "async"
+    ),
+    # host_settings.py: copy stream priority
+    "VLLM_KV_HOST_STREAM_PRIORITY": lambda: os.getenv(
+        "VLLM_KV_HOST_STREAM_PRIORITY", "low"
+    ),
+    # kv_cache_utils.py: draft SWA pool with a shared chunk (DECISIONS B7)
+    "VLLM_KV_SWA_SHARED_CHUNK": lambda: os.getenv("VLLM_KV_SWA_SHARED_CHUNK", "0"),
+    # platforms/cuda.py: compile the residual graph on SM70
+    "VLLM_SM70_COMPILE_RESIDUAL_GRAPH": lambda: os.getenv(
+        "VLLM_SM70_COMPILE_RESIDUAL_GRAPH", ""
+    ),
+    # platforms/cuda.py: CUDA graph capture sizes
+    "VLLM_SM70_CUDAGRAPH_SIZES": lambda: os.getenv("VLLM_SM70_CUDAGRAPH_SIZES", ""),
+    # sm70_dflash2_topk.py: draft LM head in FP8
+    "VLLM_SM70_DFLASH2_LM_HEAD_FP8": lambda: os.getenv(
+        "VLLM_SM70_DFLASH2_LM_HEAD_FP8", "0"
+    ),
+    # config/vllm.py, qwen_gdn_linear_attn.py: FlashQLA GDN prefill
+    "VLLM_SM70_FLASHQLA_GDN": lambda: os.getenv("VLLM_SM70_FLASHQLA_GDN", "0"),
+    # sm70_fp8_tm.py: dense FP8 prefill GEMM from this M (0 = off)
+    "VLLM_SM70_FP8_DENSE_PREFILL_MIN_M": lambda: os.getenv(
+        "VLLM_SM70_FP8_DENSE_PREFILL_MIN_M", "1024"
+    ),
+    # sm70_fp8_tm.py: TurboMind FP8 GEMMs
+    "VLLM_SM70_FP8_TURBOMIND": lambda: os.getenv("VLLM_SM70_FP8_TURBOMIND", "1"),
+    # fla/ops/chunk_delta_h.py: tensor-core chunk_h
+    "VLLM_SM70_GDN_CHUNK_H": lambda: os.getenv("VLLM_SM70_GDN_CHUNK_H", "0"),
+    # fla/ops/chunk_o.py: tensor-core chunk_o
+    "VLLM_SM70_GDN_CHUNK_O": lambda: os.getenv("VLLM_SM70_GDN_CHUNK_O", "0"),
+    # weight_utils.py: fail the boot when an FP8 layer misses its weight/scale
+    "VLLM_STRICT_QUANT_LOAD": lambda: os.getenv("VLLM_STRICT_QUANT_LOAD", "1"),
+    # sm70_dflash2_topk.py: target LM head in FP8
+    "VLLM_SM70_LM_HEAD_FP8": lambda: os.getenv("VLLM_SM70_LM_HEAD_FP8", "0"),
+    # flash_attn_v100.py: 1Cat Q8000/8192 prefill attention
+    "VLLM_SM70_PREFILL_79T": lambda: os.getenv("VLLM_SM70_PREFILL_79T", "0"),
+    # flash_attn_v100.py: dense prefill attention kernel, "splitd" (1Cat's
+    # exact Split-D) or "tetnic" (csrc/attention_sm70, exact, no workspace)
+    "VLLM_SM70_PREFILL_ATTN": lambda: os.getenv("VLLM_SM70_PREFILL_ATTN", "splitd"),
+    # tetnic prefill attention only up to this KV length (Split-D above it).
+    # A speed crossover for this box, not a kernel limit (exact to 1M+);
+    # 0 = no limit:
+    # 2026-10-02 kernel timing, ours vs Split-D: +4..10% to 132k, -4% at 262k,
+    # -9% at 524k, -12% at 1M (L2 locality of v2 at very long KV)
+    "VLLM_SM70_PREFILL_ATTN_MAX_KV": lambda: int(
+        os.getenv("VLLM_SM70_PREFILL_ATTN_MAX_KV", "196608")
+    ),
+    # tetnic 2026-11-09: run VLLM_SM70_PREFILL_ATTN=tetnic on the v3 kernel (v2 with unrolled tile phases;
+    # bitwise-equal output, tests_lab/test_prefill_attn_v3.py). Lab GPU0 150 W: +13..16% attention TFLOPS.
+    "VLLM_SM70_PREFILL_ATTN_V3": lambda: os.getenv("VLLM_SM70_PREFILL_ATTN_V3", "0") == "1",
+    # FP8 -> FP16 prefill bridge in fixed KV segments (tokens; multiple of the
+    # 1,648 page; 65920 = 5 x lcm(1648, 128) keeps results bitwise). 0 = the
+    # full-size bridge (grows with the context). Needs PREFILL_ATTN=tetnic.
+    "VLLM_FP8_BRIDGE_SEGMENT": lambda: int(os.getenv("VLLM_FP8_BRIDGE_SEGMENT", "0")),
+    # Adaptive prefill chunk (v1/core/sched/adaptive_chunk.py): STARTUP
+    # defaults; live values via POST /tetnic/scheduler (dev mode).
+    "VLLM_ADAPTIVE_CHUNK": lambda: os.getenv("VLLM_ADAPTIVE_CHUNK", "0"),
+    "VLLM_ADAPTIVE_CHUNK_ALONE": lambda: int(os.getenv("VLLM_ADAPTIVE_CHUNK_ALONE", "0")),
+    "VLLM_ADAPTIVE_CHUNK_BUSY": lambda: int(os.getenv("VLLM_ADAPTIVE_CHUNK_BUSY", "1648")),
+    "VLLM_ADAPTIVE_CHUNK_BUSY_MIN": lambda: int(
+        os.getenv("VLLM_ADAPTIVE_CHUNK_BUSY_MIN", "1")
+    ),
+    "VLLM_ADAPTIVE_CHUNK_STALL_S": lambda: float(
+        os.getenv("VLLM_ADAPTIVE_CHUNK_STALL_S", "0")
+    ),
+    # Preemption victim policy (v1/core/sched/preempt_policy.py, KV core S4):
+    # "vllm" = newest running request (upstream); "cost" = cheapest to bring
+    # back, outside an anti-thrash window of MIN_STEPS scheduler steps.
+    "VLLM_PREEMPT_POLICY": lambda: os.getenv("VLLM_PREEMPT_POLICY", "vllm"),
+    "VLLM_PREEMPT_MIN_STEPS": lambda: int(os.getenv("VLLM_PREEMPT_MIN_STEPS", "32")),
+    "VLLM_PREEMPT_CACHED_WEIGHT": lambda: float(
+        os.getenv("VLLM_PREEMPT_CACHED_WEIGHT", "0.1")
+    ),
+    # 1Cat _C (H2 patch): CUTLASS prefill GEMM for M in [6500, 8192]; read by
+    # the C++ op itself, registered here so it is a known knob
+    "VLLM_SM70_FP8_PREFILL_CUTLASS": lambda: os.getenv(
+        "VLLM_SM70_FP8_PREFILL_CUTLASS", "1"
+    ),
+    # config/speculative.py: trailing-block drop mode
+    "VLLM_SPEC_BLOCK_DROP": lambda: os.getenv("VLLM_SPEC_BLOCK_DROP", "auto"),
+    "VLLM_FLASH_V100_PREFILL_CHUNK_PROFILE": lambda: bool(
+        int(os.getenv("VLLM_FLASH_V100_PREFILL_CHUNK_PROFILE", "0"))
+    ),
+    "VLLM_FLASH_V100_PREFILL_CONTIG_DENSE": lambda: bool(
+        int(os.getenv("VLLM_FLASH_V100_PREFILL_CONTIG_DENSE", "1"))
+    ),
+    "VLLM_FLASH_V100_PREFILL_CONTIG_DENSE_ALLOW_COPY": lambda: bool(
+        int(os.getenv("VLLM_FLASH_V100_PREFILL_CONTIG_DENSE_ALLOW_COPY", "0"))
+    ),
+    "VLLM_FLASH_V100_PREFILL_CONTIG_DENSE_MIN_KV": lambda: int(
+        os.getenv("VLLM_FLASH_V100_PREFILL_CONTIG_DENSE_MIN_KV", "8192")
+    ),
+    "VLLM_FLASH_V100_PREFILL_CONTIG_DENSE_MIN_Q": lambda: int(
+        os.getenv("VLLM_FLASH_V100_PREFILL_CONTIG_DENSE_MIN_Q", "1536")
+    ),
+    "VLLM_FLASH_V100_PREFILL_D256_GQA_ARCH_128K_EXPERIMENTAL": lambda: bool(
+        int(
+            os.getenv(
+                "VLLM_FLASH_V100_PREFILL_D256_GQA_ARCH_128K_EXPERIMENTAL",
+                "1",
+            )
+        )
+    ),
+    "VLLM_FLASH_V100_PREFILL_DENSE_SPLITKV3": lambda: bool(
+        int(os.getenv("VLLM_FLASH_V100_PREFILL_DENSE_SPLITKV3", "1"))
+    ),
+    "VLLM_FLASH_V100_PREFILL_DENSE_SPLITKV3_MIN_KV": lambda: int(
+        os.getenv("VLLM_FLASH_V100_PREFILL_DENSE_SPLITKV3_MIN_KV", "32768")
+    ),
+    "VLLM_FLASH_V100_PREFILL_DENSE_SPLITKV3_Q8000_EXPERIMENTAL": lambda: bool(
+        int(
+            os.getenv(
+                "VLLM_FLASH_V100_PREFILL_DENSE_SPLITKV3_Q8000_EXPERIMENTAL",
+                "0",
+            )
+        )
+    ),
+    "VLLM_FLASH_V100_PREFILL_GATHER_DENSE": lambda: bool(
+        int(os.getenv("VLLM_FLASH_V100_PREFILL_GATHER_DENSE", "1"))
+    ),
+    "VLLM_FLASH_V100_PREFILL_GATHER_DENSE_MIN_KV": lambda: int(
+        os.getenv("VLLM_FLASH_V100_PREFILL_GATHER_DENSE_MIN_KV", "8192")
+    ),
+    "VLLM_FLASH_V100_PREFILL_GATHER_DENSE_MIN_Q": lambda: int(
+        os.getenv("VLLM_FLASH_V100_PREFILL_GATHER_DENSE_MIN_Q", "4096")
+    ),
+    "VLLM_FLASH_V100_PREFILL_SPLIT_KV": lambda: bool(
+        int(os.getenv("VLLM_FLASH_V100_PREFILL_SPLIT_KV", "0"))
+    ),
+    "VLLM_FLASH_V100_PREFILL_SPLIT_KV_MAX_Q": lambda: int(
+        os.getenv("VLLM_FLASH_V100_PREFILL_SPLIT_KV_MAX_Q", "2048")
+    ),
+    "VLLM_FLASH_V100_PREFILL_SPLIT_KV_MIN_KV": lambda: int(
+        os.getenv("VLLM_FLASH_V100_PREFILL_SPLIT_KV_MIN_KV", "32768")
+    ),
+    "VLLM_FLASH_V100_PREFILL_SPLIT_KV_MIN_Q": lambda: int(
+        os.getenv("VLLM_FLASH_V100_PREFILL_SPLIT_KV_MIN_Q", "1")
+    ),
+    "VLLM_FLASH_V100_PREFILL_SPLIT_KV_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASH_V100_PREFILL_SPLIT_KV_TOKENS", "32768")
+    ),
+    "VLLM_FLASH_V100_XQA_BATCH_CONTEXT_ROUTING": lambda: bool(
+        int(os.getenv("VLLM_FLASH_V100_XQA_BATCH_CONTEXT_ROUTING", "1"))
+    ),
+    "VLLM_SM70_DFLASH2_FUSED_SMALLQ_METADATA": lambda: bool(
+        int(os.getenv("VLLM_SM70_DFLASH2_FUSED_SMALLQ_METADATA", "0"))
+    ),
+    # Collapse five compatible target small-query metadata launches into one
+    # heterogeneous-width pointer-table kernel. The paired
+    # TP4 node trace is token/acceptance exact and reduces synchronized D2T.,
+    "VLLM_SM70_DFLASH2_GROUPED_SMALLQ_METADATA": lambda: bool(
+        int(os.getenv("VLLM_SM70_DFLASH2_GROUPED_SMALLQ_METADATA", "0"))
+    ),
+    # Copy the post-convolution Q/K/V row slices into the recurrent kernel's
+    # packed contiguous layout with one bitwise Triton launch. This replaces
+    # three reshape copies plus one cat in the exact block-eight verifier.,
+    "VLLM_SM70_PROFILE_TRACE": lambda: bool(
+        int(os.getenv("VLLM_SM70_PROFILE_TRACE", "0"))
+        or int(os.getenv("VLLM_SM70_DECODE_TILE_PROFILE", "0"))
+    ),
     # Logging level for request JSON body.
     "VLLM_REQUEST_BODY_LOG_LEVEL": lambda: os.getenv(
         "VLLM_REQUEST_BODY_LOG_LEVEL", "DEBUG"
@@ -2699,9 +3110,15 @@ def compile_factors() -> dict[str, object]:
         "VLLM_LOGGING_PREFIX",
         "VLLM_LOGGING_STREAM",
         "VLLM_LOGGING_CONFIG_PATH",
+        # Worker/profile-side behavior: affects the memory profile and the
+        # estimator-off graph-pool reserve, not compiled kernels, so they
+        # are excluded from the compile key.
+        "VLLM_GRAPH_RESERVE_RESET_PEAK",
+        "VLLM_PREFILL_GRAPH_RESERVE",
         "VLLM_LOGGING_COLOR",
         "VLLM_LOG_STATS_INTERVAL",
         "VLLM_DEBUG_LOG_API_SERVER_RESPONSE",
+        "VLLM_GREEDY_NEUTRAL_PENALTIES",
         "VLLM_TUNED_CONFIG_FOLDER",
         "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR",
         "VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS",
@@ -2712,6 +3129,14 @@ def compile_factors() -> dict[str, object]:
         "VLLM_MAX_TOKENIZE_TOKENS",
         "VLLM_POOLING_PREPROCESSING_TIMEOUT_S",
         "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS",
+        # Renderer-side tokenization behavior: affects prompt token data,
+        # not compiled kernels, so it is excluded from the compile key.
+        "VLLM_PREFIX_TOKENIZE_CACHE",
+        "VLLM_MERGE_SYSTEM_MESSAGES",
+        # Runtime pin of the prebuilt CPU kernel library; it chooses
+        # which .so loads, not what gets compiled, so it is excluded
+        # from the compile key.
+        "VLLM_CPU_KERNEL_TIER",
         "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS",
         "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
         "VLLM_IMAGE_FETCH_TIMEOUT",

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU QSA owner backed by AMX dense (`CPU_ATTN`) and sparse attention kernels."""
+"""CPU QSA owner: AMX dense (`CPU_ATTN`) or AVX2 dense/sparse kernels."""
 
 from __future__ import annotations
 
@@ -54,18 +54,25 @@ from vllm.v1.kv_cache_interface import (
 from ..common.qsa import Qwen4ExpQSAMetadata, Qwen4ExpQSAMetadataBuilder
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from .qsa_indexer import QSAIndexer
+from .runtime import qsa_cpu_kernel_isa
 
 _AMX_SUPPORTED_HEAD_SIZES = frozenset({32, 64, 96, 128, 160, 192, 224, 256, 512})
 
 
-def _can_use_amx_qsa(head_size: int, block_size: int | None = None) -> bool:
+def _can_use_cpu_qsa(head_size: int, block_size: int | None = None) -> bool:
     if head_size not in _AMX_SUPPORTED_HEAD_SIZES:
         return False
     if block_size is not None and (block_size <= 0 or block_size % 32 != 0):
         return False
-    return torch.cpu._is_amx_tile_supported() and hasattr(
-        torch.ops._C, "qsa_sparse_attention_cpu"
-    )
+    # The kernels ship as the AMX tier (no marker op) or as the AVX2+FMA
+    # tier (op `qsa_cpu_kernel_isa` reports "avx2"); runtime.py owns the
+    # rule that this CPU can run the ISA the extension carries.
+    isa = qsa_cpu_kernel_isa()
+    if isa == "avx2":
+        return torch.cpu._is_avx2_supported()
+    if isa == "amx":
+        return torch.cpu._is_amx_tile_supported()
+    return False
 
 
 def _split_amx_kv_cache(kv_cache: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -105,11 +112,14 @@ class Qwen4ExpQSACPUMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
         self.token_topk = int(
             getattr(vllm_config.model_config.hf_text_config, "indexer_budget", 2048)
         )
-        if not _can_use_amx_qsa(self.head_dim, self.block_size):
+        self.qsa_isa = qsa_cpu_kernel_isa()
+        if not _can_use_cpu_qsa(self.head_dim, self.block_size):
             raise NotImplementedError(
-                "Qwen4Exp CPU QSA requires AMX with block_size divisible by 32 "
-                f"and head_dim in {sorted(_AMX_SUPPORTED_HEAD_SIZES)}, "
-                f"got head_dim={self.head_dim}, block_size={self.block_size}"
+                "Qwen4Exp CPU QSA requires the AVX2+FMA or AMX QSA kernels, "
+                "with block_size divisible by 32 and head_dim in "
+                f"{sorted(_AMX_SUPPORTED_HEAD_SIZES)}, "
+                f"got head_dim={self.head_dim}, block_size={self.block_size}, "
+                f"kernel ISA={self.qsa_isa!r}"
             )
 
     def build(
@@ -121,7 +131,8 @@ class Qwen4ExpQSACPUMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
         del common_prefix_len, fast_build
         scheduler_metadata = None
         if (
-            common_attn_metadata.num_actual_tokens > 0
+            self.qsa_isa == "amx"
+            and common_attn_metadata.num_actual_tokens > 0
             and common_attn_metadata.max_seq_len <= self.token_topk
         ):
             scheduler_metadata = cpu_ops.cpu_attn_get_scheduler_metadata(
@@ -199,12 +210,15 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         num_kv_heads: int,
         kv_cache_dtype: str = "auto",
     ) -> None:
-        if not _can_use_amx_qsa(head_size):
+        self.qsa_isa = qsa_cpu_kernel_isa()
+        if not _can_use_cpu_qsa(head_size):
             raise NotImplementedError(
-                "Qwen4Exp CPU QSA requires AMX and head_size in "
-                f"{sorted(_AMX_SUPPORTED_HEAD_SIZES)}, got {head_size}"
+                "Qwen4Exp CPU QSA requires the AVX2+FMA or AMX QSA kernels "
+                f"and head_size in {sorted(_AMX_SUPPORTED_HEAD_SIZES)}, "
+                f"got head_size={head_size}, kernel ISA={self.qsa_isa!r}"
             )
-        torch.cpu._init_amx()
+        if self.qsa_isa == "amx":
+            torch.cpu._init_amx()
         self.num_heads = num_heads
         self.head_size = head_size
         self.num_kv_heads = num_kv_heads
@@ -234,6 +248,14 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             if slot_mapping.dtype == torch.int64 and slot_mapping.is_contiguous()
             else slot_mapping.to(torch.int64).contiguous()
         )
+        if self.qsa_isa == "avx2":
+            # Packed-layout writer for the AVX2 tier: produces the same
+            # layout as the AMX writer, so both attention tiers read it.
+            cpu_ops.qsa_reshape_and_cache_cpu(
+                key[:num_slots], value[:num_slots], key_cache, value_cache,
+                slots,
+            )
+            return
         cpu_ops.cpu_attn_reshape_and_cache(
             key[:num_slots],
             value[:num_slots],
@@ -260,8 +282,20 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             return output
         assert attn_metadata.query_start_loc is not None
         assert attn_metadata.seq_lens is not None
-        assert attn_metadata.scheduler_metadata is not None
         key_cache, value_cache = _split_amx_kv_cache(kv_cache)
+        if self.qsa_isa == "avx2":
+            cpu_ops.qsa_dense_attention_cpu(
+                query[:num_tokens],
+                key_cache,
+                value_cache,
+                attn_metadata.query_start_loc,
+                attn_metadata.seq_lens,
+                attn_metadata.block_table,
+                self.scale,
+                output[:num_tokens],
+            )
+            return output
+        assert attn_metadata.scheduler_metadata is not None
         cpu_ops.cpu_attention_with_kv_cache(
             query=query[:num_tokens],
             key_cache=key_cache,
@@ -503,10 +537,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.kv_cache,
             main_metadata.slot_mapping[:num_tokens],
         )
-        if (
-            main_metadata.scheduler_metadata is not None
-            and main_metadata.max_seq_len <= self.indexer.token_topk
-        ):
+        if main_metadata.max_seq_len <= self.indexer.token_topk:
             self.impl.forward_dense(
                 self,
                 query,

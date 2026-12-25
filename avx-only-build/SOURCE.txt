@@ -1,0 +1,1 @@
+tetnic-vllm ff1696d8d0 (claude/188-progress, git archive from amd5900 ~/src/wt-188), same commit as forge /home/daniel/t2v/tetnic-vllm

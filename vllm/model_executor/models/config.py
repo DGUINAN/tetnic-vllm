@@ -1389,21 +1389,37 @@ class MambaModelConfig(VerifyAndUpdateConfig):
         model_config = vllm_config.model_config
         cache_config = vllm_config.cache_config
 
-        if cache_config.prefix_cache_retention_interval not in (0, None):
-            raise ValueError(
-                f"prefix_cache_retention_interval "
-                f"({cache_config.prefix_cache_retention_interval}) "
-                "must be 0 or None for Mamba and hybrid Mamba models."
-            )
+        # Positive prefix_cache_retention_interval values are a production
+        # feature of the tetnic line on Mamba layouts (the live V100 engine
+        # runs 1648; one state per interval-sized segment, implemented in
+        # MambaManager.reachable_block_mask). The granularity rule
+        # (multiple of scheduler_block_size) is enforced by the coordinator
+        # validator, which is where the kv_cache_config is known; the
+        # 1219 merge's VllmConfig-level 0/None-only rejection is not present
+        # on the live line and is dropped here.
 
         if cache_config.enable_prefix_caching:
+            if cache_config.mamba_cache_mode == "none":
+                cache_config.mamba_cache_mode = "align"
+                logger.info(
+                    "Mamba cache mode is set to '%s' for %s by default "
+                    "when prefix caching is enabled",
+                    cache_config.mamba_cache_mode,
+                    model_config.architecture,
+                )
             # By default, mamba block size will be set to max_model_len (see
             # below). When enabling prefix caching, we align mamba block size
             # to the block size as the basic granularity for prefix caching.
             if cache_config.mamba_block_size is None:
                 cache_config.mamba_block_size = cache_config.block_size
-        elif cache_config.mamba_block_size is None:
-            cache_config.mamba_block_size = model_config.max_model_len
+        else:
+            if cache_config.mamba_cache_mode != "none":
+                cache_config.mamba_cache_mode = "none"
+                logger.warning(
+                    "Mamba cache mode is set to 'none' when prefix caching is disabled"
+                )
+            if cache_config.mamba_block_size is None:
+                cache_config.mamba_block_size = model_config.max_model_len
 
 
 class MiniMaxM3SparseForConditionalGenerationConfig(MiniMaxM3SparseConfig):

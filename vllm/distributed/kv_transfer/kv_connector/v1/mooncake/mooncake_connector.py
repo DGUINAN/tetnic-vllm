@@ -186,7 +186,7 @@ def _concat_transfer_arrays(chunks: list[NDArray[np.uint64]]) -> NDArray[np.uint
 _SHARED_REGION_GROUP_ID = -1
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class TransferRegion:
     layer_name: str
     layer_index: int

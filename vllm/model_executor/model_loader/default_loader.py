@@ -25,6 +25,7 @@ from vllm.model_executor.model_loader.ep_weight_filter import (
     compute_local_expert_ids,
 )
 from vllm.model_executor.model_loader.weight_utils import (
+    check_quantized_weights_loaded,
     download_safetensors_index_file_from_hf,
     download_weights_from_hf,
     fastsafetensors_weights_iterator,
@@ -596,6 +597,10 @@ class DefaultModelLoader(BaseModelLoader):
             self.track_weights_loading(
                 model, loaded_weights, quantized=model_config.quantization is not None
             )
+        elif model_config.quantization is not None and loaded_weights is not None:
+            # tetnic: an FP8 layer missing its weight/scale fails the boot even
+            # with weight tracking off (VLLM_STRICT_QUANT_LOAD)
+            check_quantized_weights_loaded(model, loaded_weights)
 
     def track_weights_loading(
         self,

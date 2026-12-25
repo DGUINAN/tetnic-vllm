@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
+import os
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -17,7 +18,7 @@ from vllm.model_executor.layers.utils import warmup_rocm_skinny_gemm_workspaces
 from vllm.model_executor.models.interfaces import MultiModalEmbeddings
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.platforms import current_platform
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import MemorySnapshot, format_gib
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -62,6 +63,7 @@ def _zero_kv_blocks_kernel(
     seg_addrs_ptr,
     seg_block_strides_ptr,
     seg_page_sizes_ptr,
+    seg_num_blocks_ptr,
     block_ids_ptr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -92,6 +94,10 @@ def _zero_kv_blocks_kernel(
     if chunk_offset >= page_size_el:
         return
     block_id = tl.load(block_ids_ptr + block_index)
+    n_logical = tl.load(seg_num_blocks_ptr + seg_index)
+    if block_id < 0 or block_id >= n_logical:
+        # Independent slabs: FA pool is longer than SWA; skip OOB.
+        return
     seg_addr = tl.load(seg_addrs_ptr + seg_index)
     ptr = tl.cast(seg_addr, tl.pointer_type(tl.int32))
     block_offset = block_id.to(tl.int64) * block_stride_el.to(tl.int64)
@@ -119,6 +125,7 @@ class KVBlockZeroer:
         static_forward_context: dict[str, Any],
         num_blocks: int,
         runner_only_attn_layers: set[str] | None = None,
+        kv_cache_config: KVCacheConfig | None = None,
     ) -> None:
         """Precompute the absolute-address table for the Triton zeroing kernel.
 
@@ -140,7 +147,16 @@ class KVBlockZeroer:
         """
         self.device = device
         self._meta: (
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int] | None
+            tuple[
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                int,
+                int,
+                int,
+            ]
+            | None
         ) = None
 
         if runner_only_attn_layers is None:
@@ -152,6 +168,18 @@ class KVBlockZeroer:
         seg_addrs: list[int] = []
         seg_block_strides: list[int] = []
         seg_page_sizes: list[int] = []
+        seg_num_blocks: list[int] = []
+        seg_backing: list[int] = []
+        # Plain-torch zeroing targets, used when Triton is not available on this
+        # platform. vllm.triton_utils swaps in a TritonPlaceholder when there is
+        # no usable Triton driver (the Vulkan / RADV iGPU bring-up path), which
+        # turns the `_zero_kv_blocks_kernel[grid](...)` launches below into
+        #   TypeError: 'function' object is not subscriptable
+        # on the first real request. Each entry is (backing_id, kv_tensor, ratio),
+        # where `ratio` maps one logical block onto `ratio` consecutive
+        # kernel-block rows of that tensor.
+        zero_rows: list[tuple[int, torch.Tensor, int]] = []
+        zero_rows_seen: set[tuple[int, int]] = set()
 
         for group in attn_groups_iter:
             spec = group.kv_cache_spec
@@ -174,11 +202,29 @@ class KVBlockZeroer:
                     continue
                 dp = kv.data_ptr()
 
-                assert kv.shape[0] % num_blocks == 0, (
+                layer_n = num_blocks
+                backing_id = 0
+                if kv_cache_config is not None:
+                    tensor = next(
+                        (
+                            t
+                            for t in kv_cache_config.kv_cache_tensors
+                            if layer_name in t.layers
+                        ),
+                        None,
+                    )
+                    if tensor is not None:
+                        layer_n = kv_cache_config.num_blocks_of(tensor)
+                        backing_id = getattr(tensor, "backing_id", 0)
+                assert kv.shape[0] % layer_n == 0, (
                     f"{layer_name}: {kv.shape[0]} kernel blocks is not a "
-                    f"multiple of {num_blocks} logical blocks"
+                    f"multiple of {layer_n} logical blocks"
                 )
-                ratio = kv.shape[0] // num_blocks
+                ratio = kv.shape[0] // layer_n
+
+                if (dp, backing_id) not in zero_rows_seen:
+                    zero_rows_seen.add((dp, backing_id))
+                    zero_rows.append((backing_id, kv, ratio))
 
                 el = kv.element_size()
                 block_stride_bytes = kv.stride(0) * el
@@ -214,9 +260,13 @@ class KVBlockZeroer:
                         seg_addrs.append(addr)
                         seg_block_strides.append(logical_block_stride_bytes // 4)
                         seg_page_sizes.append(kernel_page_bytes // 4)
+                        seg_num_blocks.append(layer_n)
+                        seg_backing.append(backing_id)
 
         if not seg_addrs:
             self._meta = None
+            self._seg_backing = []
+            self._zero_rows = []
             return
 
         max_page_size_el = max(seg_page_sizes)
@@ -225,10 +275,43 @@ class KVBlockZeroer:
             torch.tensor(seg_addrs, dtype=torch.uint64, device=self.device),
             torch.tensor(seg_block_strides, dtype=torch.int64, device=self.device),
             torch.tensor(seg_page_sizes, dtype=torch.int64, device=self.device),
+            torch.tensor(seg_num_blocks, dtype=torch.int64, device=self.device),
             (max_page_size_el + blk_size - 1) // blk_size,
             blk_size,
             len(seg_addrs),
         )
+        self._seg_backing = seg_backing
+        self._zero_rows = zero_rows
+
+    def _zero_rows_torch(
+        self, block_ids: list[int], backing_filter: int | None = None
+    ) -> None:
+        """Zero KV blocks without Triton.
+
+        Fallback for platforms where vllm.triton_utils reports HAS_TRITON False
+        (no usable Triton driver -- e.g. the Vulkan / RADV integrated-GPU path),
+        where the Triton launch in zero_block_ids() cannot be used.
+
+        A logical block maps onto `ratio` consecutive kernel-block rows, so the
+        kernel-block indices are block_ids * ratio + [0 .. ratio-1]. Zeroing the
+        whole row covers the block's page bytes and any outer-dim offsets that
+        live inside the row span.
+        """
+        if not block_ids:
+            return
+        targets = self._zero_rows
+        if backing_filter is not None:
+            targets = [t for t in targets if t[0] == backing_filter]
+        bid = torch.as_tensor(block_ids, dtype=torch.long, device=self.device)
+        for _backing, kv, ratio in targets:
+            if ratio == 1:
+                rows = bid
+            else:
+                offs = torch.arange(ratio, dtype=torch.long, device=self.device)
+                rows = (bid.unsqueeze(1) * ratio + offs.unsqueeze(0)).reshape(-1)
+            rows = rows[rows < kv.shape[0]]
+            if rows.numel():
+                kv.index_fill_(0, rows, 0)
 
     def zero_block_ids(self, block_ids: list[int]) -> None:
         """Zero the KV cache memory for the given block IDs."""
@@ -238,10 +321,14 @@ class KVBlockZeroer:
             seg_addrs,
             seg_block_strides,
             seg_page_sizes,
+            seg_num_blocks,
             max_chunks,
             blk_size,
             n_segs,
         ) = self._meta
+        if not HAS_TRITON:
+            self._zero_rows_torch(block_ids)
+            return
         n_blocks = len(block_ids)
         idx = async_tensor_h2d(block_ids, device=self.device, dtype=torch.int64)
         grid = (n_blocks, n_segs, max_chunks)
@@ -249,9 +336,57 @@ class KVBlockZeroer:
             seg_addrs,
             seg_block_strides,
             seg_page_sizes,
+            seg_num_blocks,
             idx,
             BLOCK_SIZE=blk_size,
         )
+
+    def zero_block_ids_by_group(self, ids_by_group: list[list[int]]) -> None:
+        """Zero each group's ids only on that backing's segments.
+
+        Independent slabs: FA id 5 and draft id 5 are different memory.
+        Overlay (one backing): flatten and zero all segments.
+        """
+        if self._meta is None:
+            return
+        backings = getattr(self, "_seg_backing", None) or []
+        independent = len(set(backings)) > 1 if backings else False
+        if not independent:
+            flat = [b for g in ids_by_group for b in g]
+            self.zero_block_ids(flat)
+            return
+        (
+            seg_addrs,
+            seg_block_strides,
+            seg_page_sizes,
+            seg_num_blocks,
+            max_chunks,
+            blk_size,
+            n_segs,
+        ) = self._meta
+        if not HAS_TRITON:
+            for gid, ids in enumerate(ids_by_group):
+                if ids:
+                    self._zero_rows_torch(ids, backing_filter=gid)
+            return
+        for gid, ids in enumerate(ids_by_group):
+            if not ids:
+                continue
+            idx_list = [i for i, b in enumerate(backings) if b == gid]
+            if not idx_list:
+                continue
+            sel = torch.tensor(idx_list, device=self.device, dtype=torch.long)
+            n_blocks = len(ids)
+            bid = async_tensor_h2d(ids, device=self.device, dtype=torch.int64)
+            grid = (n_blocks, len(idx_list), max_chunks)
+            _zero_kv_blocks_kernel[grid](
+                seg_addrs.index_select(0, sel),
+                seg_block_strides.index_select(0, sel),
+                seg_page_sizes.index_select(0, sel),
+                seg_num_blocks.index_select(0, sel),
+                bid,
+                BLOCK_SIZE=blk_size,
+            )
 
     def warmup(self, num_kv_blocks: int) -> None:
         """JIT-compile the zeroing kernel before the first real request."""
@@ -259,7 +394,7 @@ class KVBlockZeroer:
             self.zero_block_ids([0])
 
 
-@dataclass(eq=False, slots=True)
+@dataclass(eq=False)
 class AttentionGroup:
     backend: type[AttentionBackend]
     layer_names: list[str]
@@ -603,12 +738,13 @@ def allocate_kv_cache(
 ) -> KVCacheViews:
     """Allocate the KV cache and view it as `[B, H, N, C]` per layer.
 
-    Every KVCacheTensor places its layers in the same backing allocation: layer `l` of
-    block `b` starts at `offset + l * layer_stride + b * block_stride`. Cache
-    groups overlay each other, so tensors may address the same bytes.
+    Tensors with the same ``backing_id`` overlay one allocation: layer ``l`` of
+    block ``b`` starts at ``offset + l * layer_stride + b * block_stride``.
+    Distinct backing ids are independent rectangular slabs (mixed native page
+    bytes on LBNHC).
 
     allocate replaces the default zeroed backing allocation: it takes the
-    size in bytes and returns a one-byte-per-element tensor.
+    size in bytes and returns a one-byte-per-element tensor (one backing only).
     """
     segments = kv_cache_config.segments(layout)
     layer_spans = kv_cache_config.layer_spans(layout)
@@ -620,19 +756,36 @@ def allocate_kv_cache(
         memory = KVCacheMemory((), (), segments, layer_spans)
         return KVCacheViews({}, memory, group_kernel_block_sizes)
 
-    sizes = {tensor.size for tensor in kv_cache_config.kv_cache_tensors}
-    assert len(sizes) == 1, "KV cache tensors must share one backing allocation."
-    raw_size = sizes.pop()
     # Create the wvSplitKrc workspaces before the backing allocation and any capture.
     if current_platform.is_rocm():
         warmup_rocm_skinny_gemm_workspaces(device)
-    if allocate is not None:
-        buf = allocate(raw_size)
-    else:
-        buf = _allocate_kv_cache_buffer(raw_size, device)
+
+    tensors_by_backing: dict[int, list] = defaultdict(list)
+    for tensor in kv_cache_config.kv_cache_tensors:
+        tensors_by_backing[getattr(tensor, "backing_id", 0)].append(tensor)
+    if allocate is not None and len(tensors_by_backing) > 1:
+        raise ValueError(
+            "a custom KV cache allocator (extensible KV cache) takes one "
+            "backing; independent KV slabs have "
+            f"{len(tensors_by_backing)}"
+        )
+
+    bufs: dict[int, torch.Tensor] = {}
+    for backing_id, tensors in tensors_by_backing.items():
+        sizes = {tensor.size for tensor in tensors}
+        assert len(sizes) == 1, (
+            f"KV cache tensors for backing_id={backing_id} must share one "
+            "allocation."
+        )
+        raw_size = sizes.pop()
+        if allocate is not None:
+            bufs[backing_id] = allocate(raw_size)
+        else:
+            bufs[backing_id] = _allocate_kv_cache_buffer(raw_size, device)
 
     kv_caches: dict[str, torch.Tensor] = {}
     for tensor in kv_cache_config.kv_cache_tensors:
+        buf = bufs[getattr(tensor, "backing_id", 0)]
         first_layer = tensor.layers[0]
         group_id = kv_cache_config.group_id_by_layer[first_layer]
         spec = kv_cache_config.kv_cache_groups[group_id].kv_cache_specs[first_layer]
@@ -664,6 +817,11 @@ def layer_kernel_block_size(
 
 
 def _allocate_kv_cache_buffer(raw_size: int, device: torch.device) -> torch.Tensor:
+    # wvSplitKrc's process-lifetime static workspaces
+    # (csrc/rocm/skinny_gemms_wvsplitkrc.cu) are created lazily on the first
+    # qualifying GEMM. Force that now, before
+    # the giant backing allocation below: if one landed in this segment's
+    # rounding tail it would pin the whole segment at engine shutdown.
     if current_platform.is_rocm():
         # Pad to the page granularity MoRIIO needs to register the shared
         # backing as a single RDMA memory region. Other platforms keep the
@@ -673,6 +831,15 @@ def _allocate_kv_cache_buffer(raw_size: int, device: torch.device) -> torch.Tens
         buf_size = ((raw_size + page_size - 1) // page_size) * page_size
     else:
         buf_size = raw_size
+    if (
+        torch.device(device).type == "cpu"
+        and os.environ.get("VLLM_KV_LAZY_ZERO", "1") == "1"
+    ):
+        # CPU/UMA box: torch.zeros memsets (touches) the whole pool up front,
+        # pinning tens of GiB of RAM for blocks that are still free. Fresh
+        # anonymous pages are already zero, so leave them untouched: RAM is
+        # only used for blocks that are actually written.
+        return torch.empty(buf_size, dtype=torch.int8, device=device)
     return torch.zeros(buf_size, dtype=torch.int8, device=device)
 
 
@@ -1023,7 +1190,10 @@ def copy_kv_cache_blocks_inplace(
     if not kv_cache_block_copies:
         return
 
-    indices_np = np.array(kv_cache_block_copies, dtype=np.int64)
+    # (src, dst) only: tetnic's KVCacheBlockCopy carries a third field, backing_id, and the per-backing split
+    # happens one level up (copy_kv_cache_blocks_by_backing). Upstream #61051 built the array from the whole
+    # tuple, which gives 3 rows and breaks _block_copy_runs' reshape(2, -1) (merge seam found by the 11-28 GPU gate).
+    indices_np = np.array([(c[0], c[1]) for c in kv_cache_block_copies], dtype=np.int64)
     block_views: list[torch.Tensor] = []
     seen: set[tuple[Any, ...]] = set()
     copied_storages: set[tuple[torch.device, int]] = set()
@@ -1098,6 +1268,51 @@ def copy_kv_cache_blocks_inplace(
         blocks[dst] = blocks[src]
 
 
+def copy_kv_cache_blocks_by_backing(
+    static_forward_context: dict[str, Any],
+    kv_cache_config: Any,
+    kv_cache_block_copies: Sequence[KVCacheBlockCopy],
+    extra_tensors: Sequence[torch.Tensor] = (),
+) -> bool:
+    """Apply copies per block-pool backing, each on its own tensors and block
+    count. Returns False (nothing done) when every tensor shares one backing,
+    so the caller keeps the single-pool path.
+
+    Page-class pools give each backing an independent id space: a draft-pool
+    copy (ids 0..19) must not touch the main pool's blocks with the same ids.
+    """
+    tensors = getattr(kv_cache_config, "kv_cache_tensors", None) or []
+    if len({getattr(t, "backing_id", 0) for t in tensors}) <= 1:
+        return False
+    by_backing: dict[int, list[KVCacheBlockCopy]] = {}
+    for copy in kv_cache_block_copies:
+        by_backing.setdefault(getattr(copy, "backing_id", 0), []).append(copy)
+    for backing, copies in by_backing.items():
+        by_num_blocks: dict[int, list[torch.Tensor]] = {}
+        for tensor in tensors:
+            if getattr(tensor, "backing_id", 0) != backing:
+                continue
+            n = kv_cache_config.num_blocks_of(tensor)
+            for layer in tensor.layers:
+                ctx = static_forward_context.get(layer)
+                kv = getattr(ctx, "kv_cache", None)
+                # Mamba/GDN layers hold a list of state views (conv, ssm); every
+                # view must be copied or a resumed request reads a stale state.
+                views = kv if isinstance(kv, (list, tuple)) else [kv]
+                for view in views:
+                    if isinstance(view, torch.Tensor) and view.numel():
+                        by_num_blocks.setdefault(n, []).append(view)
+        if backing == 0 and extra_tensors:
+            n0 = next(iter(by_num_blocks), None)
+            if n0 is not None:
+                by_num_blocks[n0].extend(extra_tensors)
+        for n, kvs in by_num_blocks.items():
+            copy_kv_cache_blocks_inplace(
+                kvs, n, [(c.src_block_id, c.dst_block_id) for c in copies]
+            )
+    return True
+
+
 def is_uniform_query_len(num_reqs: int, num_tokens: int, max_query_len: int) -> bool:
     """Whether every request in the batch has the same query length.
 
@@ -1118,7 +1333,7 @@ def get_uniform_decode_token_count(
     return None
 
 
-@dataclass(slots=True)
+@dataclass
 class EncoderTimingStats:
     """Per-request timing statistics for encoder forward pass."""
 
@@ -1133,3 +1348,25 @@ class EncoderTimingStats:
             "encoder_forward_secs": self.encoder_forward_secs,
             "num_encoder_calls": self.num_encoder_calls,
         }
+
+
+def init_per_token_head_scale_caches(static_forward_context: dict) -> int:
+    """tetnic fix (2026-11-02): create the per-token-head (INT8 / INT4) KV scale views at KV-cache bind time, while
+    no block holds data. They were created lazily on a layer's first KV write, and creation fills the layer's whole
+    scale view with 1.0. On a hybrid model (Qwen3.5-style attention + GDN) an attention layer's KV tensor shares its
+    storage with other blocks' mamba-state pages, so that fill overwrote recurrent state the first request had
+    already written in the same step: the first request after boot came out wrong in eager mode (CUDA-graph capture
+    happened to create the views before any request). Returns the number of layers initialized."""
+    import torch  # noqa: PLC0415
+
+    n = 0
+    for layer in static_forward_context.values():
+        impl = getattr(layer, "impl", None)
+        kv = getattr(layer, "kv_cache", None)
+        if (impl is None or not getattr(impl, "_is_per_token_head_quant", False)
+                or not hasattr(impl, "_ensure_scale_caches") or not isinstance(kv, torch.Tensor)
+                or kv.numel() == 0):
+            continue
+        impl._ensure_scale_caches(kv)
+        n += 1
+    return n

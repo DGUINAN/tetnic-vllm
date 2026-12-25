@@ -1,0 +1,11 @@
+# Build artifacts — never commit (rebuilt by build_output_contract.sh)
+*.so
+*.o
+*.class
+__pycache__/
+# Test / bench executables (extensionless ELF)
+test_canonical
+test_capture
+test_dispatch
+bench_canonical
+dump_ref

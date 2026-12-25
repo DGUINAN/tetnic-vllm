@@ -303,11 +303,17 @@ class VllmTritonJitKernel(VllmJitKernel[CompileKeyT], Generic[CompileKeyT]):
         if arg_names is not None:
             return tuple(arg_names)
         wrapped = getattr(self.kernel, "func", None)
-        if wrapped is not None:
-            return tuple(inspect.signature(wrapped).parameters)
-        raise TypeError(
-            f"Cannot inspect kernel parameters for {type(self.kernel).__name__}"
-        )
+        if wrapped is None:
+            # With no Triton driver, vllm.triton_utils installs a placeholder and
+            # @triton.jit hands back the *undecorated* Python function. Such a
+            # function has neither Triton's .arg_names nor the JIT wrapper's
+            # .func, so the two checks above both miss and this used to raise
+            # "Cannot inspect kernel parameters for function" -- which killed
+            # every request on a host without a Triton driver (e.g. the gfx90c
+            # iGPU / Vulkan-dispatch path, where torch dispatches as CPU).
+            # Inspect the function itself instead.
+            wrapped = self.kernel
+        return tuple(inspect.signature(wrapped).parameters)
 
     def _prepare_launch_kwargs(
         self,

@@ -354,6 +354,9 @@ def initialize_ray_cluster(
     if callable(sigterm_handler):
         signal.signal(signal.SIGTERM, sigterm_handler)
 
+    if callable(sigterm_handler):
+        signal.signal(signal.SIGTERM, sigterm_handler)
+
     device_str = current_platform.ray_device_key
     if not device_str:
         raise ValueError(

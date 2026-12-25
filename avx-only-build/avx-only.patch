@@ -1,0 +1,64 @@
+diff -ru a/cmake/cpu_extension.cmake b/cmake/cpu_extension.cmake
+--- a/cmake/cpu_extension.cmake	2026-11-11 18:07:52.379226398 +0800
++++ b/cmake/cpu_extension.cmake	2026-11-11 21:44:47.892427949 +0800
+@@ -141,9 +141,18 @@
+         CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 15)
+         list(APPEND CXX_COMPILE_FLAGS "-fno-tree-pre")
+     endif()
+-    list(APPEND CXX_COMPILE_FLAGS "-mf16c")
+-    list(APPEND CXX_COMPILE_FLAGS_AVX512 ${CXX_COMPILE_FLAGS})
+-    list(APPEND CXX_COMPILE_FLAGS_AVX2 ${CXX_COMPILE_FLAGS})
++    # tetnic 2026-11-11: AVX-only hosts (Sandy Bridge, e.g. jeltz/forge CI) have no
++    # F16C/FMA/AVX2. The base _C is built for the host; give it -mf16c only when the
++    # host has F16C. The AVX2 / AVX512 variants always get it (their ISAs imply it).
++    find_isa(${CPUINFO} "f16c" X86_F16C_FOUND)
++    find_isa(${CPUINFO} "avx2" X86_AVX2_FOUND)
++    if (X86_F16C_FOUND OR CMAKE_CROSSCOMPILING)
++        list(APPEND CXX_COMPILE_FLAGS "-mf16c")
++    else()
++        message(STATUS "x86 host without F16C/AVX2: base _C uses the scalar vec_op path")
++    endif()
++    list(APPEND CXX_COMPILE_FLAGS_AVX512 ${CXX_COMPILE_FLAGS} "-mf16c")
++    list(APPEND CXX_COMPILE_FLAGS_AVX2 ${CXX_COMPILE_FLAGS} "-mf16c")
+     list(APPEND CXX_COMPILE_FLAGS_AVX512
+         "-mavx512f"
+         "-mavx512vl"
+@@ -431,8 +440,13 @@
+         PRIVATE ${oneDNN_SOURCE_DIR}/src
+     )
+     target_link_libraries(dnnl_ext dnnl torch)
+-    if (ENABLE_X86_ISA)
++    if (ENABLE_X86_ISA AND (X86_AVX2_FOUND OR CMAKE_CROSSCOMPILING))
+         target_compile_options(dnnl_ext PRIVATE ${CXX_COMPILE_FLAGS_AVX2} -fPIC)
++    elseif (ENABLE_X86_ISA)
++        # tetnic 2026-11-11: dnnl_ext is linked into the base _C too; on an AVX-only
++        # host its AVX2-compiled static initializers raised SIGILL at import.
++        # oneDNN itself dispatches by CPU at runtime, so base flags cost nothing.
++        target_compile_options(dnnl_ext PRIVATE ${CXX_COMPILE_FLAGS} -fPIC)
+     else()
+         target_compile_options(dnnl_ext PRIVATE ${CXX_COMPILE_FLAGS} -fPIC)
+     endif()
+diff -ru a/csrc/cpu/cpu_types.hpp b/csrc/cpu/cpu_types.hpp
+--- a/csrc/cpu/cpu_types.hpp	2026-11-11 18:07:52.514228113 +0800
++++ b/csrc/cpu/cpu_types.hpp	2026-11-11 18:07:54.156248973 +0800
+@@ -1,7 +1,7 @@
+ #ifndef CPU_TYPES_HPP
+ #define CPU_TYPES_HPP
+ 
+-#if defined(__x86_64__)
++#if defined(__x86_64__) && defined(__AVX2__)
+   // x86 implementation
+   #include "cpu_types_x86.hpp"
+ #elif defined(__powerpc__)
+@@ -16,6 +16,11 @@
+ #elif defined(__riscv_v)
+   // riscv implementation
+   #include "cpu_types_riscv.hpp"
++#elif defined(__x86_64__)
++  // tetnic 2026-11-11: x86 without AVX2 (AVX-only Sandy Bridge CI hosts):
++  // portable scalar vec_op, correct but slower. Two-AVX-op emulation is the
++  // faster follow-up if a CI model needs the speed.
++  #include "cpu_types_scalar.hpp"
+ #else
+   #warning "unsupported vLLM cpu implementation, vLLM will compile with scalar"
+   #include "cpu_types_scalar.hpp"

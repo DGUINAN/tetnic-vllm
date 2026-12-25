@@ -52,7 +52,12 @@ install(CODE "set(CMAKE_INSTALL_LOCAL_ONLY TRUE)" ALL_COMPONENTS)
 set(PYTHON_SUPPORTED_VERSIONS "3.11" "3.12" "3.13" "3.14")
 
 # Supported AMD GPU architectures.
-set(HIP_SUPPORTED_ARCHS "gfx906;gfx908;gfx90a;gfx942;gfx950;gfx1250;gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1170;gfx1171;gfx1200;gfx1201")
+# tetnic: gfx90c = Cezanne Vega iGPU (e.g. Ryzen 9 5900HX). It is NOT in AMD's official
+# ROCm support matrix, so kernels are not validated upstream; we build for it
+# deliberately and own that validation. The intersection logic in
+# override_gpu_arches() means this only ever takes effect on a machine that
+# actually reports gfx90c, so other targets are unaffected.
+set(HIP_SUPPORTED_ARCHS "gfx906;gfx908;gfx90a;gfx90c;gfx942;gfx950;gfx1250;gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1170;gfx1171;gfx1200;gfx1201")
 
 # ROCm installation prefix. Default to /opt/rocm but allow override via
 # -DROCM_PATH=/your/rocm/path when invoking cmake.
@@ -113,6 +118,29 @@ endif()
 # etc.
 #
 find_package(Torch REQUIRED)
+
+# Supported NVIDIA architectures.
+# This check must happen after find_package(Torch) because that's when CMAKE_CUDA_COMPILER_VERSION gets defined
+if(DEFINED CMAKE_CUDA_COMPILER_VERSION AND
+   CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.4)
+  # Rubin (10.7) can run SM100 family code, but CUDA 13.4 also supports
+  # targeting it directly.
+  set(CUDA_SUPPORTED_ARCHS "7.5;8.0;8.6;8.7;8.9;9.0;10.0;10.7;11.0;12.0")
+elseif(DEFINED CMAKE_CUDA_COMPILER_VERSION AND
+   CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+   # starting from CUDA 12.9 and Blackwell (10.0), we use family-specific targets (10.0f, 12.0f, etc)
+   # to support the whole generation without specifying all sub-architectures
+   # see: https://developer.nvidia.com/blog/nvidia-blackwell-and-nvidia-cuda-12-9-introduce-family-specific-architecture-features/
+  set(CUDA_SUPPORTED_ARCHS "7.5;8.0;8.6;8.7;8.9;9.0;10.0;11.0;12.0")
+elseif(DEFINED CMAKE_CUDA_COMPILER_VERSION AND
+   CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
+  # Lab (xeon-ai-1): stock main dropped 7.0 on CUDA 12.8. Keep Volta so
+  # FLASH_ATTN_V100 sidecar can sit on this tree. Not a 1Cat binding edit.
+  # tetnic: 6.1 = Pascal (GTX 10xx, dracut 1050 Ti); CUDA 13 cannot target it.
+  set(CUDA_SUPPORTED_ARCHS "6.1;7.0;7.5;8.0;8.6;8.7;8.9;9.0;10.0;10.1;10.3;12.0;12.1")
+else()
+  set(CUDA_SUPPORTED_ARCHS "6.1;7.0;7.5;8.0;8.6;8.7;8.9;9.0")
+endif()
 
 #
 # spinloop extension (pure CXX; must stay above the non-CUDA device branch so
@@ -211,7 +239,9 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
   elseif(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
     set(CUDA_SUPPORTED_ARCHS "7.5;8.0;8.6;8.7;8.9;9.0;10.0;11.0;12.0")
   else()
-    set(CUDA_SUPPORTED_ARCHS "7.5;8.0;8.6;8.7;8.9;9.0;10.0;10.1;10.3;12.0;12.1")
+    # tetnic: keep Volta (7.0, the V100s in production) and Pascal (6.1) on CUDA
+    # 12.8/12.9, as the list above does; upstream's second list here overrode it.
+    set(CUDA_SUPPORTED_ARCHS "6.1;7.0;7.5;8.0;8.6;8.7;8.9;9.0;10.0;10.1;10.3;12.0;12.1")
   endif()
 
   #
@@ -379,6 +409,84 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     WITH_SOABI)
 endif()
 
+#
+# Legacy _C extension (ROCm only — CUDA ops migrated to _C_stable_libtorch)
+#
+
+if(VLLM_GPU_LANG STREQUAL "HIP")
+  set(VLLM_EXT_SRC)
+  # Octave KV cache (store, decode, rotation, prefill): only built for the
+  # validated architectures, gfx1100 (RDNA3), gfx1151 (RDNA3.5) and gfx942 (MI300).
+  set(VLLM_OCTAVE_KV OFF)
+  if(VLLM_GPU_ARCHES MATCHES "gfx942|gfx1100|gfx1151")
+    set(VLLM_OCTAVE_KV ON)
+    list(APPEND VLLM_EXT_SRC
+      "csrc/attention/octave_torch_bindings.cpp"
+      "csrc/attention/octave_attn.cu"
+      "csrc/attention/octave_decode_wmma_rdna3.cu"
+      "csrc/attention/octave_prefill_rdna3.cu"
+      "csrc/attention/octave_prefill_cdna.cu"
+      "csrc/attention/octave_decode_mfma_cdna.cu"
+    )
+  endif()
+
+  set(VLLM_OCTAVE_RDNA4_ARCHES)
+  foreach(_arch IN LISTS VLLM_GPU_ARCHES)
+    if(_arch STREQUAL "gfx1200" OR _arch STREQUAL "gfx1201")
+      list(APPEND VLLM_OCTAVE_RDNA4_ARCHES ${_arch})
+    endif()
+  endforeach()
+
+  if(VLLM_OCTAVE_KV OR VLLM_OCTAVE_RDNA4_ARCHES)
+    message(STATUS "Enabling C extension.")
+    define_extension_target(
+      _C
+      DESTINATION vllm
+      LANGUAGE ${VLLM_GPU_LANG}
+      SOURCES ${VLLM_EXT_SRC}
+      COMPILE_FLAGS ${VLLM_GPU_FLAGS}
+      ARCHITECTURES ${VLLM_GPU_ARCHES}
+      USE_SABI 3
+      WITH_SOABI)
+    if(VLLM_OCTAVE_KV)
+      # MFMA accumulators in VGPRs: in AGPRs every online-softmax rescale of
+      # the output copies it through 64 extra VGPRs and halves the occupancy.
+      set_source_files_properties(
+        "${CMAKE_CURRENT_BINARY_DIR}/csrc/attention/octave_decode_mfma_cdna.hip"
+        PROPERTIES COMPILE_FLAGS "-mllvm -amdgpu-mfma-vgpr-form")
+    endif()
+  else()
+    # _C holds only the Octave KV and RDNA4 Octave ops. setup.py still requests
+    # the target on ROCm, so keep an empty one when neither is built.
+    add_custom_target(_C)
+  endif()
+
+  if(VLLM_OCTAVE_RDNA4_ARCHES)
+    # Compile the native HIP kernels only for RDNA4 in multi-arch builds.
+    add_library(octave_rdna4 OBJECT
+      "csrc/attention/octave_rdna4/geometry.hip"
+      "csrc/attention/octave_rdna4/decode.hip"
+      "csrc/attention/octave_rdna4/prefill.hip"
+      "csrc/attention/octave_rdna4/prefix.hip")
+    set_target_properties(octave_rdna4 PROPERTIES
+      HIP_STANDARD 20
+      HIP_STANDARD_REQUIRED ON
+      HIP_ARCHITECTURES "${VLLM_OCTAVE_RDNA4_ARCHES}"
+      POSITION_INDEPENDENT_CODE ON)
+    target_sources(_C PRIVATE "csrc/attention/octave_rdna4/torch_bindings.cpp")
+    if(NOT VLLM_OCTAVE_KV)
+      # octave_torch_bindings.cpp defines PyInit__C when it is built, and a
+      # second definition fails to link.
+      set_source_files_properties(
+        "csrc/attention/octave_rdna4/torch_bindings.cpp"
+        PROPERTIES COMPILE_DEFINITIONS VLLM_OCTAVE_RDNA4_REGISTER_EXTENSION)
+    endif()
+    target_link_libraries(_C PRIVATE octave_rdna4)
+    message(STATUS
+      "Building RDNA4 Octave ops for ${VLLM_OCTAVE_RDNA4_ARCHES}")
+  endif()
+endif() # _C HIP endif
+
 # TORCH_TARGET_VERSION of _C_stable_libtorch, _moe_C_stable_libtorch and the
 # object libraries linked into them (currently 2.11). Objects linked into one
 # library must be built against the same version.
@@ -460,6 +568,12 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/cache_kernels_fused.cu"
     "csrc/custom_all_gather_reduce_scatter.cu"
     "csrc/custom_all_gather_reduce_scatter_ops.cpp"
+    # AR impl selection (V100-only, Claude scope fix 2026-12-14): the
+    # entry above is upstream's csrc/custom_all_reduce.cu (byte-identical
+    # to the merge base) — the impl for EVERY build. The 1Cat
+    # tile-runtime AR (decision 4, plan §3.2b shape-b) is swapped in for
+    # it ONLY when the CUDA arch list is exactly 7.0; see the
+    # VLLM_1CAT_AR gate below.
     "csrc/custom_all_reduce.cu"
     "csrc/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu"
     "csrc/fused_kimi_k3_mla_key_concat_kv_cache_kernel.cu"
@@ -470,6 +584,60 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/fused_minimax_m3_qknorm_rope_kv_insert_kernel.cu"
       "csrc/rocm/quickreduce/torch_bindings.cpp"
       "csrc/rocm/quickreduce/custom_quickreduce.cu")
+  endif()
+
+  if(VLLM_GPU_LANG STREQUAL "HIP")
+    list(APPEND VLLM_STABLE_EXT_SRC
+      "csrc/rocm/quickreduce/torch_bindings.cpp"
+      "csrc/rocm/quickreduce/custom_quickreduce.cu")
+  endif()
+
+  # VLLM_1CAT_AR gate (Claude BLOCKER scope fix 2026-12-14; plan §3.2b
+  # shape-b, V100-only): swap the AR impl in _C_stable_libtorch to the
+  # vendored 1Cat tile-runtime all-reduce ONLY when the CUDA arch list is
+  # EXACTLY 7.0 (our V100 wheels). Every other build (Blackwell, Ampere,
+  # ROCm, any TP>1 box) compiles upstream's csrc/custom_all_reduce.cu —
+  # byte-identical to the merge base — per the standing rule that the
+  # native GPU path is upstream + our fixes and V100-specific code stays
+  # V100-only. Single _C_custom_ar registration either way (the
+  # torch_bindings.cpp schema block is untouched); the trampoline dir
+  # csrcAliases/sm70_ar maps the port's `#include
+  # "custom_all_reduce.cuh"` to the vendored 1Cat header WITHOUT touching
+  # the tree's general csrc/custom_all_reduce.cuh /
+  # csrc/custom_collective_common.cuh (both stay upstream for all builds).
+  set(VLLM_1CAT_AR OFF)
+  if(VLLM_GPU_LANG STREQUAL "CUDA" AND CUDA_ARCHS STREQUAL "7.0")
+    set(VLLM_1CAT_AR ON)
+    list(REMOVE_ITEM VLLM_STABLE_EXT_SRC "csrc/custom_all_reduce.cu")
+    list(APPEND VLLM_STABLE_EXT_SRC
+      "csrc/sm70_prod/allreduce/custom_all_reduce_stable_abi.cu")
+    message(STATUS
+      "VLLM_1CAT_AR: arch list is exactly 7.0 — _C_custom_ar uses the "
+      "vendored 1Cat tile-runtime all-reduce "
+      "(csrc/sm70_prod/allreduce/custom_all_reduce_stable_abi.cu).")
+  else()
+    message(STATUS
+      "VLLM_1CAT_AR: off (CUDA arch list != exactly 7.0) — _C_custom_ar "
+      "uses upstream csrc/custom_all_reduce.cu. The 1Cat tile-runtime AR "
+      "is V100-only.")
+  endif()
+
+  if(VLLM_GPU_LANG STREQUAL "CUDA" AND
+     DEFINED CMAKE_CUDA_COMPILER_VERSION AND
+     CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0)
+
+    if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
+      cuda_archs_loose_intersection(COOPERATIVE_TOPK_ARCHS
+        "9.0a;10.0f;10.1f;10.3f;10.7f;11.0f;12.0f;12.1f" "${CUDA_ARCHS}")
+    else()
+      cuda_archs_loose_intersection(COOPERATIVE_TOPK_ARCHS
+        "9.0a;10.0a;10.1a;10.3a;12.0a;12.1a" "${CUDA_ARCHS}")
+    endif()
+
+    if(COOPERATIVE_TOPK_ARCHS)
+      list(APPEND VLLM_GPU_FLAGS "-DVLLM_ENABLE_COOPERATIVE_TOPK=1")
+
+    endif()
   endif()
 
   if(VLLM_GPU_LANG STREQUAL "CUDA")
@@ -521,7 +689,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     # Arch sets shared by the kernels below, see cuda_archs_for_compiler.
     set(SM100_ARCHS
       12.8: 10.0a 10.1a 10.3a
-      13.0: 10.0f 11.0f # 10.0f overrides 10.0a and 10.3a
+      13.0: 10.0f 10.7f 11.0f # 10.0f overrides 10.0a and 10.3a
       13.4: 10.7f
     )
     set(SM120_ARCHS
@@ -1110,6 +1278,15 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     # Needed by CUTLASS kernels
     target_compile_definitions(_C_stable_libtorch PRIVATE
       CUTLASS_ENABLE_DIRECT_CUDA_DRIVER_CALL=1)
+    # VLLM_1CAT_AR (see the gate above): on the exactly-sm_70 build, put
+    # the trampoline dir ahead of csrc/ so the 1Cat AR port's
+    # `#include "custom_all_reduce.cuh"` resolves to the VENDORED 1Cat
+    # header, leaving the tree's general csrc/custom_all_reduce.cuh
+    # untouched for every other build.
+    if(VLLM_1CAT_AR)
+      target_include_directories(_C_stable_libtorch BEFORE PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/csrcAliases/sm70_ar")
+    endif()
   elseif(VLLM_GPU_LANG STREQUAL "HIP")
     target_compile_definitions(_C_stable_libtorch PRIVATE USE_ROCM)
     
@@ -1196,10 +1373,19 @@ set_gencode_flags_for_srcs(
   CUDA_ARCHS "${CUDA_ARCHS}")
 
 if(VLLM_GPU_LANG STREQUAL "CUDA")
-  # Prefer native FP32 warp-max on the SM100 family.
-  optional_cuda_sources(muse_spark_routing
-    ARCHS ALL
-    PREFER_ARCHS 13.0: 10.0f
+  set(MUSE_SPARK_ROUTING_ARCHS)
+  foreach(_arch IN LISTS CUDA_ARCHS)
+    # Prefer the family variant for native FP32 warp-max where it is supported.
+    cuda_archs_for_compiler(_routing_arch "${_arch}" 13.0: 10.0f)
+    if(NOT _routing_arch)
+      set(_routing_arch "${_arch}")
+    elseif(_arch MATCHES "[+]PTX$")
+      string(APPEND _routing_arch "+PTX")
+    endif()
+    list(APPEND MUSE_SPARK_ROUTING_ARCHS "${_routing_arch}")
+  endforeach()
+  list(REMOVE_DUPLICATES MUSE_SPARK_ROUTING_ARCHS)
+  set_gencode_flags_for_srcs(
     SRCS "csrc/moe/muse_spark_routing.cu"
     EXT VLLM_MOE_EXT
   )
@@ -1376,6 +1562,108 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   # are in rocm/torch_bindings.cpp, built into _C_stable_libtorch.
   list(APPEND VLLM_SKINNY_SRC ${VLLM_SKINNY_INT4_SRC} ${VLLM_SKINNY_INT8_SRC})
 
+  # The paged attention instantiations are split over one generated translation
+  # unit per (dtype, kv-cache dtype, head size, block size); compiling them in a
+  # single file serialized ~10 min of device code generation onto one core. The
+  # same script emits the entry point prototypes and paged_attention()'s dispatch
+  # arms, so a unit cannot be compiled without being dispatched.
+  # attention_dispatch.cu only holds argument validation and is_navi detection,
+  # attention_kernels.cuh the kernels and launchers.
+  #
+  set(ROCM_ATTN_GEN_SCRIPT
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/generate_paged_attn.py)
+  # Editing the script has to re-run configure, otherwise the units on disk stay
+  # stale until something else triggers a reconfigure.
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    ${ROCM_ATTN_GEN_SCRIPT})
+  file(MD5 ${ROCM_ATTN_GEN_SCRIPT} ROCM_ATTN_GEN_SCRIPT_HASH)
+  # The script records this key plus the exact list of files it wrote, in a stamp
+  # next to the outputs; the list is what CMake uses as the source list, so a
+  # stray `attention_paged_attn_*.cu` or a partially deleted set cannot slip in.
+  # The stamp lives in the source tree (not in a per-build-directory cache)
+  # because the outputs do. Whether the Navi kernel set is instantiated is a
+  # compile definition, not part of the generated text, so the units are identical
+  # for every build directory and arch list.
+  set(ROCM_ATTN_GEN_STAMP
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/.paged_attn_generated)
+
+  # Sets OUT_SRCS to the .cu files the stamp lists, or to nothing when the stamp
+  # is missing, written by another version of the script, or lists a missing file
+  # (all of which mean "regenerate").
+  function (vllm_rocm_attn_generated_srcs out_srcs)
+    set(${out_srcs} "" PARENT_SCOPE)
+    if (NOT EXISTS ${ROCM_ATTN_GEN_STAMP})
+      return()
+    endif()
+    file(STRINGS ${ROCM_ATTN_GEN_STAMP} _lines)
+    if (NOT _lines)
+      return()
+    endif()
+    list(GET _lines 0 _key)
+    list(REMOVE_AT _lines 0)
+    if (NOT _key STREQUAL "${ROCM_ATTN_GEN_SCRIPT_HASH}")
+      return()
+    endif()
+    set(_srcs)
+    foreach (_f ${_lines})
+      if (NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/${_f})
+        return()
+      endif()
+      if (_f MATCHES "\\.cu$")
+        list(APPEND _srcs csrc/rocm/${_f})
+      endif()
+    endforeach()
+    set(${out_srcs} ${_srcs} PARENT_SCOPE)
+  endfunction()
+
+  vllm_rocm_attn_generated_srcs(VLLM_ATTENTION_PAGED_ATTN_SRC)
+  if (NOT VLLM_ATTENTION_PAGED_ATTN_SRC)
+    execute_process(
+      COMMAND ${Python_EXECUTABLE} ${ROCM_ATTN_GEN_SCRIPT}
+              ${ROCM_ATTN_GEN_SCRIPT_HASH}
+      RESULT_VARIABLE rocm_attn_generation_result
+      OUTPUT_FILE ${CMAKE_CURRENT_BINARY_DIR}/rocm_attn_generation.log
+      ERROR_FILE ${CMAKE_CURRENT_BINARY_DIR}/rocm_attn_generation.log
+    )
+
+    if (NOT rocm_attn_generation_result EQUAL 0)
+      message(FATAL_ERROR "Paged attention generation failed."
+                          " Result: \"${rocm_attn_generation_result}\""
+                          "\nCheck the log for details: "
+                          "${CMAKE_CURRENT_BINARY_DIR}/rocm_attn_generation.log")
+    endif()
+    vllm_rocm_attn_generated_srcs(VLLM_ATTENTION_PAGED_ATTN_SRC)
+    if (NOT VLLM_ATTENTION_PAGED_ATTN_SRC)
+      message(FATAL_ERROR "Paged attention generation produced no sources; see "
+                          "${CMAKE_CURRENT_BINARY_DIR}/rocm_attn_generation.log")
+    endif()
+    message(STATUS "Paged attention generation completed successfully.")
+  else()
+    message(STATUS "Paged attention generation is up to date.")
+  endif()
+
+  # Configure deps too, so a plain `ninja` on an out-of-tree build dir regenerates
+  # a missing unit (e.g. after `git clean -X`) instead of failing on a missing
+  # source; see docs/contributing/incremental_build.md. pip install reruns anyway.
+  list(TRANSFORM VLLM_ATTENTION_PAGED_ATTN_SRC
+    PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/ OUTPUT_VARIABLE _attn_generated_abs)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    ${ROCM_ATTN_GEN_STAMP} ${_attn_generated_abs})
+
+  set(VLLM_ROCM_EXT_SRC
+    "csrc/rocm/torch_bindings.cpp"
+    "csrc/rocm/attention_dispatch.cu"
+    ${VLLM_ATTENTION_PAGED_ATTN_SRC})
+
+  # Compress the offloaded device binaries. The 9-arch release build packs
+  # ~2 GiB of .hip_fatbin into _rocm_C.abi3.so, which pushes the module past
+  # the 2 GiB reach of the 32-bit PC-relative relocations in crtbegin's .text
+  # and makes both mold and lld fail with "relocation R_X86_64_PC32 against
+  # .eh_frame out of range". --offload-compress keeps the device debug info
+  # (so the RelWithDebInfo build type is unchanged) while shrinking the
+  # fatbin ~20x (2103 MiB -> 95.8 MiB, module ~2200 MiB -> 125.9 MiB).
+  set(VLLM_ROCM_EXT_FLAGS ${VLLM_GPU_FLAGS} --offload-compress)
+
   # skinny_gemms*.cu are built on gfx9/gfx11 ISA (MFMA, dot2/dot4, legacy
   # s_waitcnt asm) that gfx1250 (gfx12) does not provide. Exclude them from the
   # gfx1250 build and disable their op registrations (VLLM_SKIP_SKINNY_GEMMS);
@@ -1394,7 +1682,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       POSITION_INDEPENDENT_CODE ON)
     target_include_directories(_rocm_C_skinny PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/csrc)
     target_compile_options(_rocm_C_skinny PRIVATE
-      $<$<COMPILE_LANGUAGE:${VLLM_GPU_LANG}>:${VLLM_GPU_FLAGS}>)
+      $<$<COMPILE_LANGUAGE:${VLLM_GPU_LANG}>:${VLLM_ROCM_EXT_FLAGS}>)
     # The skinny GEMMs only use the stable ABI and are linked into
     # _C_stable_libtorch, so they build against its TORCH_TARGET_VERSION.
     target_compile_definitions(_rocm_C_skinny PRIVATE
@@ -1404,6 +1692,81 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   else()
     message(STATUS "Only gfx1250, skipping skinny_gemms")
     target_compile_definitions(_C_stable_libtorch PRIVATE VLLM_SKIP_SKINNY_GEMMS)
+  endif()
+
+  set(VLLM_ROCM_HAS_GFX1100 OFF)
+  if(VLLM_GPU_ARCHES MATCHES "gfx1100")
+    set(VLLM_ROCM_HAS_GFX1100 ON)
+    list(APPEND VLLM_ROCM_EXT_SRC
+      "csrc/rocm/q_gemm_rdna3.cu"
+      "csrc/rocm/q_gemm_rdna3_wmma.cu"
+      "csrc/rocm/moe_q_gemm_rdna3.cu"
+      "csrc/rocm/moe_q4_wmma_rdna3.cu"
+      "csrc/rocm/mxfp4_w4a8_gemv_rdna3.cu")
+  endif()
+
+  set(VLLM_ROCM_HAS_GFX115X OFF)
+  if(VLLM_GPU_ARCHES MATCHES "gfx115[0-3]")
+    set(VLLM_ROCM_HAS_GFX115X ON)
+    list(APPEND VLLM_ROCM_EXT_SRC
+      "csrc/rocm/rdna35_gdn_chunked.cu")
+  endif()
+
+  # The W4A8 MoE decode kernel supports every gfx11 GPU (gfx1100-gfx1103,
+  # gfx1150, gfx1151), so it does not need gfx1100 in the target list.
+  set(VLLM_ROCM_HAS_GFX11 OFF)
+  if(VLLM_GPU_ARCHES MATCHES "gfx11[0-9]+")
+    set(VLLM_ROCM_HAS_GFX11 ON)
+    list(APPEND VLLM_ROCM_EXT_SRC
+      "csrc/rocm/moe_w4a8_decode_rdna3.cu")
+  endif()
+
+  # RDNA3.5 attention kernels (gfx1151 only).
+  set(VLLM_ROCM_HAS_RDNA_ATTN OFF)
+  if("gfx1151" IN_LIST VLLM_GPU_ARCHES)
+    set(VLLM_ROCM_HAS_RDNA_ATTN ON)
+    include(cmake/rocm_rdna_attn.cmake)
+    rdna_attn_target(_rocm_C_rdna_attn "gfx1151")
+    list(APPEND VLLM_ROCM_EXT_SRC "csrc/rocm/rdna_registry.cu")
+  endif()
+
+  define_extension_target(
+    _rocm_C
+    DESTINATION vllm
+    LANGUAGE ${VLLM_GPU_LANG}
+    SOURCES ${VLLM_ROCM_EXT_SRC}
+    COMPILE_FLAGS ${VLLM_ROCM_EXT_FLAGS}
+    ARCHITECTURES ${VLLM_GPU_ARCHES}
+    USE_SABI 3
+    WITH_SOABI)
+
+  # The paged attention units are identical whatever the arch list is; whether the
+  # Navi (gfx11/gfx12) kernel set is needed is decided here, as a compile
+  # definition, so no generated file has to be rewritten for a different build
+  # directory. Keep this predicate in sync with is_navi_gpu() in
+  # csrc/rocm/attention_dispatch.cu.
+  set(_ROCM_NAVI_ARCHS ${VLLM_GPU_ARCHES})
+  list(FILTER _ROCM_NAVI_ARCHS INCLUDE REGEX "gfx1[12]")
+  set(_ROCM_NO_NAVI_ARCHS ${VLLM_GPU_ARCHES})
+  list(FILTER _ROCM_NO_NAVI_ARCHS EXCLUDE REGEX "gfx1[12]")
+  if(_ROCM_NO_NAVI_ARCHS AND NOT _ROCM_NAVI_ARCHS)
+    message(STATUS "paged attention: CDNA only (${VLLM_GPU_ARCHES}), "
+                   "Navi kernels not instantiated")
+    target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_ATTN_NO_NAVI)
+  endif()
+
+  if(VLLM_ROCM_HAS_GFX1100)
+    target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_GFX1100)
+  endif()
+  if(VLLM_ROCM_HAS_GFX115X)
+    target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_GFX115X)
+  endif()
+  if(VLLM_ROCM_HAS_RDNA_ATTN)
+    target_link_libraries(_rocm_C PRIVATE _rocm_C_rdna_attn)
+    target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_RDNA_ATTN)
+  endif()
+  if(VLLM_ROCM_HAS_GFX11)
+    target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_GFX11)
   endif()
 endif()
 
@@ -1438,6 +1801,8 @@ if (VLLM_GPU_LANG STREQUAL "CUDA")
     endif()
     include(cmake/external_projects/fmha_sm100.cmake)
     include(cmake/external_projects/flashkda.cmake)
+    # vendored Strata kernels (csrc/strata) for Flash-Next on sm86; see cmake/strata.cmake
+    include(cmake/strata.cmake)
     include(cmake/external_projects/tml_fa4.cmake)
 
     # vllm-flash-attn should be last as it overwrites some CMake functions

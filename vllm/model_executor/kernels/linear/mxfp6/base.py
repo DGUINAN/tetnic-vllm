@@ -8,7 +8,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from ..base import LinearKernel
 
 
-@dataclass(slots=True)
+@dataclass
 class MxFp6LinearLayerConfig:
     """Configuration for an MXFP6 linear layer.
 

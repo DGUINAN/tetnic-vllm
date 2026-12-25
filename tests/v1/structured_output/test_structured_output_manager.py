@@ -48,7 +48,7 @@ def tokenizer():
     return AutoTokenizer.from_pretrained(TOKENIZER)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class FlowCase:
     """One bitmask -> accept -> post-accept bitmask scenario."""
 

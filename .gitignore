@@ -32,6 +32,15 @@ __pycache__/
 # C extensions
 *.so
 
+# Grok session internals (if someone dumps a raw session dir)
+memory/grok/**/*.sqlite*
+memory/grok/**/*.lock
+memory/grok/**/terminal/
+memory/grok/**/events.jsonl
+memory/grok/**/updates.jsonl
+memory/grok/**/rewind_points.jsonl
+memory/grok/**/recap_requests/
+
 # Rust binaries
 vllm/vllm-rs
 

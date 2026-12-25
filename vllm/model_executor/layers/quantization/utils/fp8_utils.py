@@ -1032,6 +1032,17 @@ def w8a8_triton_block_scaled_mm(
 
         _on_gfx1250 = on_gfx1250()
 
+    # SM70 addition: V100 Triton cannot compile fp8e4nv. Dequant + fp32
+    # matmul (same idea as the gfx1250 NaN workaround). Slow; boots SM70.
+    # SM75+ keeps vLLM main's Triton kernel.
+    cap = current_platform.get_device_capability()
+    if (
+        current_platform.is_cuda()
+        and cap is not None
+        and cap.to_int() < 75
+    ):
+        _on_gfx1250 = True
+
     if _on_gfx1250:
         # Torch upcast reference: dequantize A,B to fp32 and matmul in fp32.
         # Avoids the gfx1250 native-fp8 block GEMM NaN bug. Correct but slow.

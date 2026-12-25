@@ -249,6 +249,10 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
         # Quark quantizes only Linear and MoE layers; PLE tables stay BF16.
         if isinstance(quant_config, QuarkConfig):
             return Qwen4ExpPLEUnquantizedEmbeddingMethod()
+        # tetnic-halo: weight-only int4 configs target the MoE experts and linear layers;
+        # the PLE tables are never quantized through this route.
+        if quant_config.get_name() in ("gptq", "auto_gptq", "awq", "auto_awq", "moe_wna16"):
+            return Qwen4ExpPLEUnquantizedEmbeddingMethod()
         if isinstance(quant_config, Fp8Config):
             ignored_layers = quant_config.ignored_layers
             if is_layer_skipped(

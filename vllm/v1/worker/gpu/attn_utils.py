@@ -18,6 +18,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
     CommonAttentionMetadata,
@@ -488,6 +489,157 @@ def build_slot_mappings_by_layer(
         for layer_name in kv_cache_group.layer_names:
             slot_mappings_by_layer[layer_name] = slot_mapping
     return slot_mappings_by_layer
+
+
+@dataclass
+class CommonGDNSpecMetadata:
+    """Batch-level GDN spec metadata. One object, every GDN layer borrows it.
+
+    State block ids stay per-group. From: 1Cat ``compute_common_gdn_attn_metadata``.
+    """
+
+    num_prefills: int
+    num_prefill_tokens: int
+    num_decodes: int
+    num_decode_tokens: int
+    num_spec_decodes: int
+    num_spec_decode_tokens: int
+    spec_query_start_loc: torch.Tensor
+    non_spec_query_start_loc: torch.Tensor | None
+    non_spec_query_start_loc_cpu: torch.Tensor | None
+    spec_sequence_masks_cpu: torch.Tensor
+    spec_sequence_masks: torch.Tensor
+    spec_token_indx: torch.Tensor
+    non_spec_token_indx: torch.Tensor
+    # True when every spec row leads the batch, so spec/non-spec tokens are
+    # contiguous slices of the token stream instead of argsort gathers.
+    is_spec_prefix_contiguous: bool = False
+
+
+def compute_common_gdn_attn_metadata(
+    *,
+    num_decode_draft_tokens_cpu: torch.Tensor | None,
+    query_start_loc: torch.Tensor,
+    query_start_loc_cpu: torch.Tensor,
+    num_spec: int,
+) -> CommonGDNSpecMetadata | None:
+    """Classify spec vs non-spec once. C++ owns the counts/mask."""
+    if num_spec <= 0 or num_decode_draft_tokens_cpu is None:
+        return None
+    from vllm.v1.core.kv_cache_pages import gdn_common_spec_plan_from_tensors
+
+    n = int(query_start_loc_cpu.numel()) - 1
+    if n <= 0:
+        return None
+    query_lens_cpu = query_start_loc_cpu[1 : n + 1] - query_start_loc_cpu[:n]
+    mask_t, counts_t = gdn_common_spec_plan_from_tensors(
+        num_decode_draft_tokens_cpu[:n],
+        query_lens_cpu,
+        reclassify_mixed=True,
+    )
+    spec_n = int(counts_t[0].item())
+    spec_tok = int(counts_t[1].item())
+    n_prefill = int(counts_t[2].item())
+    prefill_tok = int(counts_t[3].item())
+    n_decode = int(counts_t[4].item())
+    decode_tok = int(counts_t[5].item())
+    if spec_n == 0:
+        return None
+    device = query_start_loc.device
+    spec_sequence_masks_cpu = mask_t.to(dtype=torch.bool)
+    spec_sequence_masks = async_tensor_h2d(spec_sequence_masks_cpu, device)
+    if n_prefill == 0 and n_decode == 0:
+        spec_token_size = min(
+            spec_n * (num_spec + 1),
+            int(query_start_loc_cpu[-1].item()),
+        )
+        spec_token_indx = torch.arange(
+            spec_token_size, dtype=torch.int32, device=query_start_loc.device
+        )
+        non_spec_token_indx = torch.empty(
+            0, dtype=torch.int32, device=query_start_loc.device
+        )
+        spec_query_start_loc = query_start_loc[: spec_n + 1]
+        non_spec_query_start_loc = None
+        non_spec_query_start_loc_cpu = None
+        is_spec_prefix_contiguous = False
+    elif bool(spec_sequence_masks_cpu[:spec_n].all()):
+        # Spec rows lead the batch: slice instead of argsort gathering. The
+        # first spec_n rows are exactly the spec rows (spec_n counts them
+        # all), so the token stream splits at spec_tok.
+        total_tokens = int(query_start_loc_cpu[-1].item())
+        token_indx = torch.arange(
+            total_tokens, dtype=torch.int32, device=query_start_loc.device
+        )
+        spec_token_indx = token_indx[:spec_tok]
+        non_spec_token_indx = token_indx[spec_tok:]
+        spec_query_start_loc = query_start_loc[: spec_n + 1]
+        non_spec_query_start_loc = query_start_loc[spec_n:] - spec_tok
+        non_spec_query_start_loc_cpu = query_start_loc_cpu[spec_n:] - spec_tok
+        logger.info_once(
+            "GDN common metadata: spec-prefix contiguous batch: "
+            "%d spec decodes (%d spec tokens, num_spec=%d), "
+            "%d prefills (%d tokens), %d plain decodes (%d tokens), "
+            "%d tokens total",
+            spec_n,
+            spec_tok,
+            num_spec,
+            n_prefill,
+            prefill_tok,
+            n_decode,
+            decode_tok,
+            total_tokens,
+        )
+        is_spec_prefix_contiguous = True
+    else:
+        # Mixed batch. Masked selections and cumsums run on the CPU copies and
+        # go up pinned: a GPU boolean index or an unpinned non_blocking copy
+        # syncs the host every mixed step (VLLM_GPU_SYNC_CHECK).
+        query_lens = async_tensor_h2d(query_lens_cpu, device)
+        spec_token_masks = torch.repeat_interleave(
+            spec_sequence_masks,
+            query_lens,
+            output_size=int(query_start_loc_cpu[-1].item()),
+        )
+        index = torch.argsort(spec_token_masks, stable=True)
+        num_non_spec = prefill_tok + decode_tok
+        non_spec_token_indx = index[:num_non_spec]
+        spec_token_indx = index[num_non_spec:]
+        spec_query_start_loc_cpu = torch.zeros(spec_n + 1, dtype=torch.int32)
+        torch.cumsum(
+            query_lens_cpu[spec_sequence_masks_cpu],
+            dim=0,
+            out=spec_query_start_loc_cpu[1:],
+        )
+        non_spec_query_start_loc_cpu = torch.zeros(
+            query_lens_cpu.numel() - spec_n + 1, dtype=torch.int32
+        )
+        torch.cumsum(
+            query_lens_cpu[~spec_sequence_masks_cpu],
+            dim=0,
+            out=non_spec_query_start_loc_cpu[1:],
+        )
+        spec_query_start_loc = async_tensor_h2d(spec_query_start_loc_cpu, device)
+        non_spec_query_start_loc = async_tensor_h2d(
+            non_spec_query_start_loc_cpu, device
+        )
+        is_spec_prefix_contiguous = False
+    return CommonGDNSpecMetadata(
+        num_prefills=n_prefill,
+        num_prefill_tokens=prefill_tok,
+        num_decodes=n_decode,
+        num_decode_tokens=decode_tok,
+        num_spec_decodes=spec_n,
+        num_spec_decode_tokens=spec_tok,
+        spec_query_start_loc=spec_query_start_loc,
+        non_spec_query_start_loc=non_spec_query_start_loc,
+        non_spec_query_start_loc_cpu=non_spec_query_start_loc_cpu,
+        spec_sequence_masks_cpu=spec_sequence_masks_cpu,
+        spec_sequence_masks=spec_sequence_masks,
+        spec_token_indx=spec_token_indx,
+        non_spec_token_indx=non_spec_token_indx,
+        is_spec_prefix_contiguous=is_spec_prefix_contiguous,
+    )
 
 
 def build_attn_metadata(

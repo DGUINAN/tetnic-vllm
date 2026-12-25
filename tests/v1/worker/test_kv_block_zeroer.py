@@ -120,6 +120,7 @@ def test_block_ids_are_not_overwritten_while_copy_is_in_flight():
         torch.tensor([storage.data_ptr()], dtype=torch.uint64, device=device),
         torch.tensor([page_size_el], dtype=torch.int64, device=device),
         torch.tensor([page_size_el], dtype=torch.int64, device=device),
+        torch.tensor([num_blocks] * 1, dtype=torch.int64, device=device),  # seg_num_blocks (tetnic)
         page_size_el // page_size_el,  # max_chunks = 1
         page_size_el,  # blk_size
         1,  # n_segs
@@ -172,6 +173,7 @@ def test_non_uniform_page_sizes():
         ),
         torch.tensor(seg_page_sizes, dtype=torch.int64, device=device),
         torch.tensor(seg_page_sizes, dtype=torch.int64, device=device),
+        torch.tensor([num_blocks] * 2, dtype=torch.int64, device=device),  # seg_num_blocks (tetnic)
         (max_ps + blk_size - 1) // blk_size,
         blk_size,
         2,
@@ -214,6 +216,7 @@ def test_packed_segment_zeros_only_its_last_block_page():
         ),
         torch.tensor([block_stride_el], dtype=torch.int64, device=device),
         torch.tensor([page_size_el], dtype=torch.int64, device=device),
+        torch.tensor([num_blocks] * 1, dtype=torch.int64, device=device),  # seg_num_blocks (tetnic)
         1,
         page_size_el,
         1,
@@ -258,7 +261,7 @@ def test_large_dsv4_launch_geometry(monkeypatch):
     )
 
     assert zeroer._meta is not None
-    _, _, seg_page_sizes, max_chunks, blk_size, n_segs = zeroer._meta
+    _, _, seg_page_sizes, _, max_chunks, blk_size, n_segs = zeroer._meta
     assert seg_page_sizes.tolist() == page_sizes
     assert (max_chunks, blk_size, n_segs) == (10, 1024, 181)
 
@@ -304,6 +307,7 @@ def test_warmup_compiles_for_all_block_counts():
         torch.tensor([storage.data_ptr()], dtype=torch.uint64, device=device),
         torch.tensor([page_size_el], dtype=torch.int64, device=device),
         torch.tensor([page_size_el], dtype=torch.int64, device=device),
+        torch.tensor([num_blocks] * 1, dtype=torch.int64, device=device),  # seg_num_blocks (tetnic)
         1,  # max_chunks
         page_size_el,  # blk_size
         1,  # n_segs
@@ -344,6 +348,7 @@ def test_warmup_respects_available_block_count():
         torch.tensor([storage.data_ptr()], dtype=torch.uint64, device=device),
         torch.tensor([page_size_el], dtype=torch.int64, device=device),
         torch.tensor([page_size_el], dtype=torch.int64, device=device),
+        torch.tensor([1], dtype=torch.int64, device=device),  # seg_num_blocks (tetnic)
         1,
         page_size_el,
         1,

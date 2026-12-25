@@ -12,7 +12,7 @@ from ...utils import assert_spec_decode_metrics, evaluate_llm_for_gsm8k
 from ..utils import run_acceptance_length_eval
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class DFlashCorrectnessConfig:
     model: str
     draft_model: str

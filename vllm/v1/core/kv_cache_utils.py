@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """KV-Cache Utilities."""
 
+import copy
 import hashlib
 import math
 import os
 import weakref
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import (
@@ -24,6 +26,7 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.hashing import xxhash, xxhash_cbor
+from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
@@ -242,6 +245,9 @@ def trim_null_head(blocks: _BlockSeq) -> _BlockSeq:
 class KVCacheBlockCopy(NamedTuple):
     src_block_id: int
     dst_block_id: int
+    # Block-pool backing the ids belong to. Page-class pools (tetnic) give each
+    # backing its own id space; 0 when every group shares one pool.
+    backing_id: int = 0
 
 
 class FreeKVCacheBlockQueue:
@@ -855,6 +861,18 @@ def partial_hash_hits_enabled(
     return True
 
 
+def eagle_proof_margin(
+    block_size: int, hash_block_size: int, fine_grained_lookup: bool
+) -> int:
+    """Tokens an EAGLE group matches past a cache hit before dropping them.
+
+    Fine-grained lookups drop one hash unit; others drop one cache block.
+    """
+    if fine_grained_lookup and block_size > hash_block_size:
+        return hash_block_size
+    return block_size
+
+
 def resolve_kv_cache_block_sizes(
     kv_cache_config: KVCacheConfig,
     vllm_config: VllmConfig,
@@ -1155,6 +1173,47 @@ def get_max_concurrency_for_kv_cache_config(
     """
     num_blocks_per_request = 0
     host_blocks_per_request = 0
+    independent = (
+        len({getattr(t, "backing_id", 0) for t in kv_cache_config.kv_cache_tensors})
+        > 1
+    )
+    if independent:
+        # One pool per backing; groups sharing a backing sum their need.
+        # Concurrency is the tightest pool (Cycle 64 printed 1.38× on 51 ids).
+        required_by_backing: dict[int, int] = defaultdict(int)
+        pool_by_backing: dict[int, int] = {}
+        for group in kv_cache_config.kv_cache_groups:
+            if group.host_resident or not group.layer_names:
+                continue
+            # 12-09 merge: groups hold per-layer specs now (no kv_cache_spec).
+            required = group.max_allocated_blocks_per_request(vllm_config)
+            if required <= 0:
+                continue
+            tensor = next(
+                t
+                for t in kv_cache_config.kv_cache_tensors
+                if t.layers and t.layers[0] in group.layer_names
+            )
+            bid = getattr(tensor, "backing_id", 0)
+            required_by_backing[bid] += required
+            pool_by_backing[bid] = kv_cache_config.num_blocks_of(tensor)
+        limits: list[float] = [
+            pool_by_backing[bid] / required
+            for bid, required in required_by_backing.items()
+        ]
+        if not limits:
+            return 0.0
+        if kv_cache_config.hisparse_host_num_blocks:
+            host_blocks_per_request = sum(
+                g.max_allocated_blocks_per_request(vllm_config)
+                for g in kv_cache_config.kv_cache_groups
+                if g.host_resident
+            )
+            if host_blocks_per_request:
+                limits.append(
+                    kv_cache_config.hisparse_host_num_blocks / host_blocks_per_request
+                )
+        return min(limits)
     for group in kv_cache_config.kv_cache_groups:
         required = group.max_allocated_blocks_per_request(vllm_config)
         if group.host_resident:
@@ -1168,6 +1227,29 @@ def get_max_concurrency_for_kv_cache_config(
             kv_cache_config.hisparse_host_num_blocks / host_blocks_per_request
         )
     return min(limits)
+
+
+def generate_scheduler_kv_cache_config(
+    kv_cache_configs: list[KVCacheConfig],
+) -> KVCacheConfig:
+    """Generate the KV cache configuration for the scheduler.
+
+    Restored by the 1219 merge: upstream's engine now plans through
+    ``plan_kv_cache`` directly, but this is the tetnic line's API for
+    deriving the scheduler's config from the worker configs, and the
+    core tests exercise it.
+    """
+    assert all(
+        [cfg.num_blocks == kv_cache_configs[0].num_blocks for cfg in kv_cache_configs]
+    )
+    assert all(
+        cfg.hisparse_host_num_blocks == kv_cache_configs[0].hisparse_host_num_blocks
+        for cfg in kv_cache_configs
+    )
+    # Worker configs share scheduler geometry and the resolved zeroing
+    # decision, so use an arbitrary one to initialize the scheduler.
+    cfg = copy.deepcopy(kv_cache_configs[0])
+    return cfg
 
 
 def get_kv_cache_capacity(

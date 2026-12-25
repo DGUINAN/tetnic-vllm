@@ -20,7 +20,19 @@ from torch.distributed.distributed_c10d import is_nccl_available
 from typing_extensions import ParamSpec
 
 # import custom ops, trigger op registration
-import vllm._C_stable_libtorch  # noqa
+# P7 (torch 2.10 lab): main moved CUDA ops to _C_stable_libtorch (2.13+
+# Tensor.layout()). 1Cat keeps legacy _C as the 2.10 op pack and treats
+# stable as optional — missing stable ops fail at the call site. Same
+# pattern as 1Cat 1.5.0 platforms/cuda.py. Production :8000 is untouched.
+try:
+    import vllm._C  # noqa
+except ImportError:
+    # Empty / pre-copy lab install has neither .so yet. Stable is 2.13+
+    # on main; do not require it here. Missing ops fail at the call site.
+    pass
+
+with contextlib.suppress(ImportError):
+    import vllm._C_stable_libtorch  # noqa
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.utils.import_utils import import_pynvml
@@ -281,13 +293,18 @@ class CudaPlatformBase(Platform):
 
     @classmethod
     def import_kernels(cls) -> None:
-        """Import CUDA kernel extensions (_C_stable_libtorch)."""
+        """Import CUDA kernel extensions.
+
+        P7: prefer legacy _C (2.10 op pack). Stable is optional.
+        """
         try:
-            import vllm._C_stable_libtorch  # noqa: F401
+            import vllm._C  # noqa: F401
         except ImportError as e:
-            logger.warning_once(
-                "Failed to import from vllm._C_stable_libtorch: %s", repr(e)
-            )
+            logger.warning_once("Failed to import from vllm._C: %s", repr(e))
+        with contextlib.suppress(ImportError):
+            import vllm._C_stable_libtorch  # noqa: F401
+        with contextlib.suppress(ImportError):
+            import vllm._moe_C  # noqa: F401
         with contextlib.suppress(ImportError):
             import vllm._moe_C_stable_libtorch  # noqa: F401
 
@@ -385,6 +402,133 @@ class CudaPlatformBase(Platform):
                 "with multimodal-bidirectional attention."
             )
             scheduler_config.disable_chunked_mm_input = True
+
+        # SM70: inductor can emit Ada Triton fp8e4nv (B06). Default is
+        # still CompilationMode.NONE. Opt-in residual-graph: FA-V100 and
+        # TurboMind FP8 GEMM are custom ops, so inductor only sees fp16
+        # RMS/SiLU/add. That is 1Cat 0DOT3_COMPILE_GRAPH, not a blanket
+        # undo of B06. --enforce-eager still kills graphs.
+        if (
+            model_config is not None
+            and cls.has_device_capability(70)
+            and not cls.has_device_capability(75)
+        ):
+            from vllm.config.compilation import CompilationMode, CUDAGraphMode
+
+            cc = vllm_config.compilation_config
+            compile_residual = os.environ.get(
+                "VLLM_SM70_COMPILE_RESIDUAL_GRAPH", ""
+            ).strip().lower() in ("1", "true", "yes") or os.environ.get(
+                "VLLM_SM70_FLASH_V100_0DOT3_COMPILE_GRAPH", ""
+            ).strip().lower() in ("1", "true", "yes")
+            if compile_residual and not model_config.enforce_eager:
+                cc.mode = CompilationMode.VLLM_COMPILE
+                if cc.cudagraph_mode == CUDAGraphMode.NONE:
+                    cc.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+                cc.inductor_compile_config["combo_kernels"] = True
+                cc.inductor_compile_config["benchmark_combo_kernel"] = True
+                # Cycle 39: default [1,2,4,8,16,24,32] + inductor graphs
+                # left 1.6 GiB KV vs 1.76 needed for 8192. 1Cat TP=2 spec
+                # uses [1,2,4,8,9]. Always pin, even if sizes were set.
+                sizes = [1, 2, 4, 8, 9]
+                # KV-BALANCE.md knob: capture widths in tokens (8 per request
+                # at n=7). Graphs cost VRAM taken from KV; test before raising.
+                raw_sizes = os.environ.get("VLLM_SM70_CUDAGRAPH_SIZES", "").strip()
+                if raw_sizes:
+                    sizes = sorted({int(x) for x in raw_sizes.split(",") if x.strip()})
+                spec = vllm_config.speculative_config
+                if spec is not None and spec.num_speculative_tokens:
+                    sizes = sorted(
+                        set(sizes) | {int(spec.num_speculative_tokens) + 1}
+                    )
+                cc.cudagraph_capture_sizes = sizes
+                cc.max_cudagraph_capture_size = max(sizes)
+                # Upstream (model runner V2) resolves the split prefill/decode
+                # graph sizes BEFORE this hook and records them; pinning only the
+                # deprecated shared sizes left the split ones at the default grid
+                # (the pin no longer decided what is captured) and a later
+                # replace() of the config (DFlash drafter) rejected the mismatch.
+                # Re-resolve from the pin as if the user had passed these sizes.
+                for f in (
+                    "prefill_cudagraph_capture_token_sizes",
+                    "max_prefill_cudagraph_capture_tokens",
+                    "decode_cudagraph_capture_request_sizes",
+                    "max_decode_cudagraph_capture_requests",
+                ):
+                    if hasattr(cc, f):
+                        setattr(cc, f, None)
+                if hasattr(vllm_config, "_set_cudagraph_sizes"):
+                    vllm_config._set_cudagraph_sizes()
+                # From: 1Cat vllm/config/vllm.py  0DOT3_COMPILE_GRAPH
+                # v0.21 subtracts a dummy-graph profiler from the 0.85
+                # KV budget (Cycle 39 starved 1.6 vs 1.76 GiB). 1Cat
+                # zeros the profiler so util goes to KV; real capture
+                # still happens in warmup. Honor an explicit env.
+                if "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS" not in os.environ:
+                    os.environ["VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS"] = "0"
+                    logger.warning_once(
+                        "SM70/V100 residual-graph: "
+                        "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0 "
+                        "(0.85 goes to KV; real graphs still capture). "
+                        "Set =1 to keep the v0.21 profiler."
+                    )
+                logger.warning_once(
+                    "SM70/V100: inductor residual-graph ON "
+                    "(combo_kernels; FA-V100 + TurboMind are custom ops). "
+                    "Kill VLLM_SM70_COMPILE_RESIDUAL_GRAPH=0."
+                )
+            else:
+                if cc.mode != CompilationMode.NONE:
+                    logger.warning_once(
+                        "SM70/V100: inductor off (emits Ada fp8e4nv). "
+                        "CUDA graphs stay unless --enforce-eager. "
+                        "Opt-in: VLLM_SM70_COMPILE_RESIDUAL_GRAPH=1."
+                    )
+                cc.mode = CompilationMode.NONE
+                if model_config.enforce_eager:
+                    cc.cudagraph_mode = CUDAGraphMode.NONE
+            irp = vllm_config.kernel_config.ir_op_priority
+            irp.rms_norm = ["vllm_c", "native"]
+            irp.fused_add_rms_norm = ["vllm_c", "native"]
+            # Eager prefill: GemmaRMSNorm passes an fp32 weight, which vllm_c
+            # rejects -> native (~12 kernels/call). triton_f32w fuses it; it
+            # claims only uncompiled calls with >= MIN_ROWS rows (decode graphs
+            # unchanged). 0 = off.
+            if os.environ.get("VLLM_SM70_TRITON_ADD_RMS_NORM", "0") == "1":
+                irp.fused_add_rms_norm = ["triton_f32w", "vllm_c", "native"]
+            logger.warning_once(
+                "SM70/V100: IR rms_norm/fused_add_rms_norm → vllm_c "
+                "(was native because inductor was still on when "
+                "platform IR defaults ran)."
+            )
+
+            # Vendored SM70 production kernels (csrc/sm70_prod, 1Cat
+            # 949728e891): fail loudly at startup when a path that ACTUALLY
+            # uses them is requested but _sm70_prod_C is missing or fails to
+            # load. Decision 6 (Claude 2026-12-14): the silent-import-gap
+            # fallback is what killed DFlash2 in window 3. Claude's review
+            # 2026-12-14: "requested" is the model's quant config selecting
+            # the sm70_fp8_tm method / the DFlash2 FP8 LM head being on /
+            # the FLASH_ATTN_V100 backend being selected — NOT the
+            # VLLM_SM70_FP8_TURBOMIND="1" default, so a box that never uses
+            # TurboMind starts with the .so absent and is not refused.
+            from vllm.model_executor.layers.quantization.sm70_fp8_tm import (
+                require_ops_or_fail as _sm70_prod_require,
+            )
+
+            _attn_backend = vllm_config.attention_config.backend
+            _attn_backend_name = (
+                getattr(_attn_backend, "name", None)
+                or str(_attn_backend or "")
+            ).upper()
+            if "FLASH_ATTN_V100" in _attn_backend_name:
+                # Explicit request: the Split-D prefill kernels are the
+                # traced 51% production prefill hot path of this backend.
+                _sm70_prod_require(
+                    vllm_config, name="require_sm70_prod_fa2_splitd"
+                )
+            else:
+                _sm70_prod_require(vllm_config)
 
         if (
             in_wsl()

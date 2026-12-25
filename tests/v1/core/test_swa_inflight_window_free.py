@@ -245,3 +245,27 @@ def test_connector_finish_frees_on_settled_basis():
     scheduler.update_from_output(out0, _make_model_runner_output(out0))
     scheduler._connector_finished(request)
     assert _num_null_blocks(scheduler, req_id) == NUM_OUT_OF_WINDOW_BLOCKS
+
+
+def test_swa_growth_planning_respects_admission_cap():
+    """T22 (2026-10-02): anti-thrash admission plans a waiter's growth to the
+    end of its prompt. For a sliding-window pool that must be bounded by the
+    per-request admission cap (what the request can hold at once), or a long
+    prompt 'needs' more blocks than the pool has and is deferred whenever
+    anyone else is running."""
+    scheduler = create_scheduler(
+        block_size=BLOCK_SIZE,
+        max_num_batched_tokens=64,
+        kv_cache_layer_config=SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=BLOCK_SIZE, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+            sliding_window=SLIDING_WINDOW,
+        ),
+    )
+    request = create_requests(num_requests=1, num_tokens=4000, block_size=BLOCK_SIZE)[0]
+    manager = scheduler.kv_cache_manager.coordinator.single_type_managers[0]
+    cap = manager.max_admission_blocks_per_request
+    assert cap is not None and cap < 4000 // BLOCK_SIZE
+    needs = scheduler.kv_cache_manager.growth_needs(request, 0, 4000)
+    assert 0 < sum(needs.values()) <= cap

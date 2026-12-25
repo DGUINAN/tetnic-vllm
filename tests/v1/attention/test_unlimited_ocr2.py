@@ -307,7 +307,7 @@ def test_rswa_keeps_input_and_bounds_1000_output_tokens(block_size):
     """The existing R-SWA manager recycles output blocks in a bounded pool."""
     from tests.v1.core.utils import new_kv_cache_group
     from vllm.v1.core.block_pool import BlockPool
-    from vllm.v1.core.single_type_kv_cache_manager import RSWAManager
+    from vllm.tetnic.managers import RSWAManager
     from vllm.v1.kv_cache_interface import AttentionSpec
 
     prefix, window = 1000, 128

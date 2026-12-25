@@ -34,11 +34,11 @@ class LinearKernelOracle:
         return is_requantization_source()
 
 
-@dataclass(slots=True)
+@dataclass
 class MMLinearLayerConfig: ...
 
 
-@dataclass(slots=True)
+@dataclass
 class Params:
     """Base class for quantized layer parameters.
 
@@ -94,7 +94,7 @@ class Params:
         )
 
 
-@dataclass(slots=True)
+@dataclass
 class FP8Params(Params):
     """FP8 layer parameters with typed fields."""
 

@@ -11,9 +11,7 @@ post-load processing has the hazards found on real models:
     registered as a retired parameter (NVFP4 `weight_scale_2`);
 (e) post-load processing that must never run on converted bytes (packing);
 (f) post-load processing grows a weight (padding): a reload writes it into
-    the existing storage to keep its address;
-(g) online quantization: the kernel dtype cannot hold the checkpoint tensor,
-    which its loader quantizes as it arrives.
+    the existing storage to keep its address.
 
 Invariant: a reload equals a cold start on the new weights, at the startup
 addresses.
@@ -29,6 +27,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
 from vllm.model_executor.layers.quantization.online.fp8 import (
     Fp8PerTensorOnlineLinearMethod,
 )
@@ -145,11 +144,6 @@ def _pad(layer):  # (f): kernel layout larger than the checkpoint's
     replace_parameter(layer, "weight", torch.nn.functional.pad(layer.weight, (0, 4)))
 
 
-def _quantize_int8(weight):  # (g): bf16 checkpoint tensor, int8 kernel tensor
-    scale = weight.float().abs().amax() / 127
-    return (weight / scale).round().to(torch.int8), scale
-
-
 _SHAPES = {
     "attn.kv_b.weight": ((8, 4), torch.bfloat16),
     "proj.weight": ((4, 6), torch.bfloat16),
@@ -158,7 +152,6 @@ _SHAPES = {
     "nvfp4.weight_scale_2": ((), torch.float32),
     "engram.weight": ((3, 5), torch.bfloat16),
     "pad.weight": ((4, 4), torch.bfloat16),
-    "online.weight": ((4, 6), torch.bfloat16),
 }
 _PWAL = {
     "attn.kv_b": None,
@@ -167,7 +160,6 @@ _PWAL = {
     "nvfp4": _consume_scale_2,
     "engram": _pack,
     "pad": _pad,
-    "online": _transpose,
 }
 
 
@@ -189,13 +181,8 @@ class _ToyModel(torch.nn.Module):
                 if not hasattr(parent, part):
                     parent.add_module(part, _Layer(_PWAL[".".join(path[: i + 1])]))
                 parent = getattr(parent, part)
-            if name.startswith("online."):  # as an int8 checkpoint
-                parent.params_dtype, dtype = dtype, torch.int8
-                scale = torch.nn.Parameter(torch.empty(()), False)
-                parent.register_parameter("weight_scale", scale)
             param = torch.nn.Parameter(torch.empty(shape, dtype=dtype), False)
             parent.register_parameter(local, param)
-        quantize_on_load(self.online, "weight", _quantize_int8, "weight_scale")
 
     def load_weights(self, weights):
         params = dict(self.named_parameters())
@@ -312,7 +299,6 @@ class TestReloadEqualsColdStart:
             ["nvfp4.weight", "nvfp4.global_scale"],
             ["engram.weight"],
             ["pad.weight"],
-            ["online.weight", "online.weight_scale"],
         ],
         ids=[
             "a-parent-derived",
@@ -321,7 +307,6 @@ class TestReloadEqualsColdStart:
             "d-consumed-scale",
             "e-not-idempotent",
             "f-grows",
-            "g-online-quant",
         ],
     )
     def test_new_checkpoint_hazard(self, names):
@@ -459,6 +444,19 @@ class TestRefusals:
 
         monkeypatch.setattr(_ToyModel, "__init__", with_humming_layer)
         with pytest.raises(RuntimeError, match="humming"):
+            _cold_start(_checkpoint())
+
+    def test_uninitialized_param_refused(self, monkeypatch):
+        # out-of-tree loaders (GGUF) can leave unused lazy parameters
+        # unmaterialized: they have no storage, hence no checkpoint layout
+        init = _ToyModel.__init__
+
+        def with_lazy_param(self):
+            init(self)
+            self.proj.unused = torch.nn.UninitializedParameter(requires_grad=False)
+
+        monkeypatch.setattr(_ToyModel, "__init__", with_lazy_param)
+        with pytest.raises(RuntimeError, match=r"uninitialized .*proj\.unused"):
             _cold_start(_checkpoint())
 
     def test_replaced_param_refused(self):
@@ -711,6 +709,9 @@ def _config(**overrides) -> SimpleNamespace:
     return SimpleNamespace(**(fields | overrides))
 
 
+_ONLINE = object.__new__(OnlineQuantizationConfig)
+
+
 @pytest.mark.parametrize(
     "mode,overrides,match",
     [
@@ -753,6 +754,12 @@ def _config(**overrides) -> SimpleNamespace:
             "direct",
             {"model_config": SimpleNamespace(quantization="torchao")},
             "torchao",
+        ),
+        ("direct", {"quant_config": _ONLINE}, "online quantization"),
+        (
+            "direct",
+            {"quant_config": SimpleNamespace(online_quantization_config=_ONLINE)},
+            "online quantization",
         ),
         (
             "direct",
@@ -798,6 +805,8 @@ def _config(**overrides) -> SimpleNamespace:
         "offload-prefetch",
         "offload-uva",
         "torchao",
+        "online-config",
+        "online-composed",
         "draft-lm-head-quant",
         "sharded-rdt",
         "layerwise-sharded-rdt",
@@ -856,3 +865,19 @@ def test_auto_refused_model_reloads_layerwise(monkeypatch):
     finish_reload(target, _MODEL_CONFIG, _DEVICE)
     assert calls == ["init", "finalize"]
     assert reloads_directly(_cold_start(_checkpoint()))
+
+
+def test_auto_uninitialized_param_reloads_layerwise(monkeypatch):
+    # auto mode must not fail the cold start: the model reloads layerwise
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "auto")
+    config = _config(weight_transfer_config=_IPC)
+    monkeypatch.setattr(direct, "get_current_vllm_config_or_none", lambda: config)
+    init = _ToyModel.__init__
+
+    def with_lazy_param(self):
+        init(self)
+        self.proj.unused = torch.nn.UninitializedParameter(requires_grad=False)
+
+    monkeypatch.setattr(_ToyModel, "__init__", with_lazy_param)
+    model = _cold_start(_checkpoint())
+    assert not direct.reloads_directly(model)

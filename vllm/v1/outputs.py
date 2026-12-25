@@ -344,6 +344,12 @@ class ModelRunnerOutput:
     # req_id -> num_nans_in_logits
     num_nans_in_logits: dict[str, int] | None = None
 
+    # req_id -> prompt tokens the model itself reused instead of computing (a
+    # model-side cache such as the Strata conversation cache, which replaces
+    # vLLM's prefix cache). The scheduler reports them as cached tokens.
+    model_cached_tokens: dict[str, int] | None = None
+
+    # information related to cudagraph execution
     # The step's CUDA graph mode and padding. Always set for real steps: it is
     # a few ints, and feeds the always-on Prometheus metrics.
     cudagraph_stats: CUDAGraphStat | None = None

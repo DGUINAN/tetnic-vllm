@@ -66,6 +66,11 @@ def main():
 
     if sys.argv[1:2] != ["snapshot"]:
         cli_env_setup()
+    if sys.argv[1:2] == ["serve"]:
+        # tetnic: settings staged through the IPC door admin API apply to this start (tetnic_knobs.py)
+        from vllm.entrypoints.tetnic_knobs import apply_pending_at_start
+
+        apply_pending_at_start()
 
     vllm.entrypoints.cli.benchmark.main.maybe_exec_rust_bench()
 

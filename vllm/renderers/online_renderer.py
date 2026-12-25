@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
@@ -80,7 +81,7 @@ ResponsesPreviousMessages: TypeAlias = (
 )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class ResponsesRenderResult:
     messages: ResponsesPreviousMessages
     engine_input: EngineInput
@@ -326,33 +327,39 @@ class OnlineRenderer:
             tool_dicts = None
         else:
             tool_dicts = [tool.model_dump() for tool in request.tools]
+            with suppress(Exception):
+                object.__setattr__(request, "_cached_tool_dicts", tool_dicts)
 
-        if not self.use_harmony:
-            # Common case.
-            error_check_ret = self.validate_chat_template(
-                request_chat_template=request.chat_template,
-                chat_template_kwargs=request.chat_template_kwargs,
-            )
-            if error_check_ret is not None:
-                return error_check_ret
+        try:
+            if not self.use_harmony:
+                # Common case.
+                error_check_ret = self.validate_chat_template(
+                    request_chat_template=request.chat_template,
+                    chat_template_kwargs=request.chat_template_kwargs,
+                )
+                if error_check_ret is not None:
+                    return error_check_ret
 
-            conversation, engine_inputs = await self.preprocess_chat(
-                request,
-                request.messages,
-                tool_dicts=tool_dicts,
-                parser=self.parser,
-                skip_mm_cache=skip_mm_cache,
-                tok_params=tok_params,
-            )
-        else:
-            # For GPT-OSS.
-            self.adjust_harmony_request(request)
-            should_include_tools = tool_dicts is not None
-            conversation, engine_inputs = self._make_request_with_harmony(
-                request,
-                should_include_tools,
-                tok_params=tok_params,
-            )
+                conversation, engine_inputs = await self.preprocess_chat(
+                    request,
+                    request.messages,
+                    tool_dicts=tool_dicts,
+                    parser=self.parser,
+                    skip_mm_cache=skip_mm_cache,
+                    tok_params=tok_params,
+                )
+            else:
+                # For GPT-OSS.
+                self.adjust_harmony_request(request)
+                should_include_tools = tool_dicts is not None
+                conversation, engine_inputs = self._make_request_with_harmony(
+                    request,
+                    should_include_tools,
+                    tok_params=tok_params,
+                )
+
+        except ValueError as e:
+            return self.create_error_response(str(e))
 
         observe_request_render_duration(
             cast(str, self.model_config.served_model_name),

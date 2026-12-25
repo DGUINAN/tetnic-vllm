@@ -43,6 +43,7 @@ from .bake import Copy, Targets, Traced, trace_loads
 from .direct import (
     check_checkpoint_layout_kept,
     direct_reload_active,
+    direct_reload_enabled,
     mark_loaded,
     reloads_directly,
 )
@@ -75,7 +76,7 @@ __all__ = [
 Dest = tuple[tuple[Box, torch.Tensor], ...]
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class Entry:
     name: str
     shape: tuple[int, ...]  # from the metadata
@@ -85,7 +86,7 @@ class Entry:
     reason: str | None = None  # why it is a fallback
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class LoadPlan:
     entries: dict[str, Entry]  # per declared name, in metadata order
     dests: dict[str, Dest]  # live tensors built at plan_loads; not data
@@ -403,11 +404,8 @@ def check_plannable(model: torch.nn.Module) -> None:
         RuntimeError: the configuration cannot be planned.
 
     """
-    if not reloads_directly(model):
-        raise RuntimeError(
-            "load plan: requires direct reload; this rank reloads layerwise "
-            "(see its startup log)"
-        )
+    if not direct_reload_enabled():
+        raise RuntimeError("load plan: requires VLLM_RELOAD_MODE=direct")
     for name, module in model.named_modules():
         moe_config = getattr(module, "moe_config", None)
         parallel = getattr(moe_config, "moe_parallel_config", None)

@@ -329,6 +329,38 @@ def test_add_request_seeds_state_idx_in_mamba_blocks() -> None:
     assert state._mamba_state_idx_gpu[1] == 121
 
 
+def test_slot_reuse_after_finish_reseeds_mamba_state() -> None:
+    """Churn repro for upstream #1692: a finished request's slot must not
+    leak its state column or accepted-token count to the next request that
+    reuses the slot. In our slot-indexed shape the reseed is unconditional
+    in add_request(), and execute_model() applies finish_requests() /
+    add_requests() before the total_num_scheduled_tokens == 0 early return,
+    so lifecycle-only steps cannot strand stale per-request state."""
+    state = object.__new__(MambaHybridModelState)
+    state.cache_config = SimpleNamespace(block_size=16, mamba_block_size=880)
+    state.prefix_caching = True
+    state.mm_prefix_ranges = None
+    state.rope_state = None
+    state.prompt_embeds_state = None
+    state.num_accepted_tokens_gpu = torch.ones(2, dtype=torch.int32)
+    state._mamba_state_idx_gpu = torch.zeros(2, dtype=torch.int32)
+
+    # Request A occupies slot 1 and decodes: postprocess advances its state
+    # column well past the seed and records several accepted tokens.
+    state.add_request(1, SimpleNamespace(num_computed_tokens=107_360))
+    state._mamba_state_idx_gpu[1].fill_(999)
+    state.num_accepted_tokens_gpu[1].fill_(7)
+    # A finishes (lifecycle-only step: no forward, and no mamba cleanup).
+    # This request class keeps no request-id-keyed mamba state, so removal
+    # of the request frees the slot with the stale values still in place.
+
+    # Request B reuses slot 1 with a short prefill.
+    state.add_request(1, SimpleNamespace(num_computed_tokens=17))
+
+    assert state._mamba_state_idx_gpu[1] == 0
+    assert state.num_accepted_tokens_gpu[1] == 1
+
+
 def test_padded_prompt_tail_builds_as_spec_decode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

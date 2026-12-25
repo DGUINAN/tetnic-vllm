@@ -2538,9 +2538,18 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             # resolve() reads group_size off whichever sub-config it is handed.
             # Read-only — never write back, or a linear-only change leaks into
             # the MoE method that shares the sub-config.
-            if quant_algo is None or quant_algo not in LINEAR_ALGOS:
+            if quant_algo is None:
                 # Layer not in quantized_layers — leave unquantized
                 return UnquantizedLinearMethod()
+            if quant_algo not in LINEAR_ALGOS:
+                # A per-layer algo this build does not know must not be
+                # silently dropped to unquantized: that loads a layer at a
+                # different precision than the checkpoint intends, with no
+                # error. Fail at load instead.
+                raise ValueError(
+                    f"Unsupported quant_algo {quant_algo!r} for layer {prefix!r} "
+                    "in the ModelOpt mixed precision config."
+                )
             _, subcfg_attr = LINEAR_ALGOS[quant_algo]
             return build_linear_method(getattr(self, subcfg_attr), quant_algo, prefix)
 

@@ -33,6 +33,12 @@ class SimpleCPUOffloadMetadata(KVConnectorMetadata):
     store_gpu_blocks: list[int] = field(default_factory=list)
     store_cpu_blocks: list[int] = field(default_factory=list)
 
+    # Sync preemption snapshot (S5d): copied before this step touches any
+    # block (the GPU blocks may already belong to another request).
+    snapshot_event: int = INVALID_JOB_ID
+    snapshot_gpu_blocks: list[int] = field(default_factory=list)
+    snapshot_cpu_blocks: list[int] = field(default_factory=list)
+
     # Whether any requests were preempted this step and need flush pending transfers.
     need_flush: bool = False
 

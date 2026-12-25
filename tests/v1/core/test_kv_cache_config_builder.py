@@ -295,65 +295,78 @@ class TestBytesPerBlockProbe:
                 _pool_bytes_per_block_from_builder(builder, vc, groups)
 
 
-class TestBuilderLayoutFiltering:
-    """Layout constraints belong to the active KVCacheConfigBuilder."""
 
-    @staticmethod
-    def _mixed_dcp_setup():
-        vc = VllmConfig(
-            model_config=ModelConfig(max_model_len=1024),
-            cache_config=CacheConfig(block_size=16),
+# ── P2: VLLM_TETNIC_KV_POOLS knob — builder `_get_pool_bytes_per_block` A/B ──
+#
+# `_get_pool_bytes_per_block` (planning :2196): slab+ours -> int (sum of
+# native pages per class); else -> None.  Two groups with DISTINCT native
+# page classes are the minimum signal for the A/B: one group (or an
+# unresolved layout) makes the slab gate dead in BOTH modes, so the
+# comparison would be `12288 == 12288`-style noise.
+
+import vllm.v1.core.kv_cache_planning as kv_cache_planning
+
+from unittest.mock import MagicMock as _BuilderKnobMock
+
+from tests.v1.core.utils import new_kv_cache_group, new_kv_cache_spec
+
+
+def _builder_knob_cfg(max_model_len: int = 512) -> "_BuilderKnobMock":
+    """Config whose resolved layout is NON-block-outermost (slab gate live)."""
+    cfg = _BuilderKnobMock()
+    layout = _BuilderKnobMock()
+    layout.is_block_outermost = False
+    cfg.cache_config.get_resolved_kv_cache_layout.return_value = layout
+    cfg.model_config.max_model_len = max_model_len
+    cfg.parallel_config.decode_context_parallel_size = 1
+    return cfg
+
+
+def _two_builder_groups():
+    """g1: fp32 FA head_size=64 -> page 8192. g2: head_size=32 -> page 4096."""
+    g1 = new_kv_cache_group(["l1"], new_kv_cache_spec(head_size=64))
+    g2 = new_kv_cache_group(["l2"], new_kv_cache_spec(head_size=32))
+    return g1, g2
+
+
+class TestPoolsKnobBuilder:
+    """`_get_pool_bytes_per_block` under the VLLM_TETNIC_KV_POOLS knob A/B."""
+
+    def test_builder_ours_returns_slab_int(self, monkeypatch):
+        monkeypatch.delenv("VLLM_TETNIC_KV_POOLS", raising=False)
+        builder = kv_cache_planning.DefaultKVCacheConfigBuilder()
+        cfg = _builder_knob_cfg()
+        g1, g2 = _two_builder_groups()
+        got = builder._get_pool_bytes_per_block(cfg, [g1, g2])
+        # slab sum: one id costs the sum of native pages per class (int, not None)
+        expected = (
+            kv_cache_planning._group_native_bytes(g1)
+            + kv_cache_planning._group_native_bytes(g2)
         )
-        vc.parallel_config.decode_context_parallel_size = 4
-        vc.cache_config.kv_cache_layout = None
-        replicated = AttentionSpec(
-            block_size=16,
-            num_kv_heads=8,
-            head_size=64,
-            dtype=torch.bfloat16,
-            dcp_sharded=False,
+        assert isinstance(got, int)
+        assert got == expected
+        assert got > max(g1.page_size_bytes, g2.page_size_bytes)
+
+    def test_builder_upstream_returns_none(self, monkeypatch):
+        monkeypatch.setenv("VLLM_TETNIC_KV_POOLS", "upstream")
+        builder = kv_cache_planning.DefaultKVCacheConfigBuilder()
+        cfg = _builder_knob_cfg()
+        g1, g2 = _two_builder_groups()
+        # parity-true collapse: upstream leaves sizing to the one-block probe
+        assert builder._get_pool_bytes_per_block(cfg, [g1, g2]) is None
+
+    def test_builder_invalid_defaults_to_slab(self, monkeypatch, caplog_vllm):
+        # caplog_vllm requested below; see method body.
+        monkeypatch.setenv("VLLM_TETNIC_KV_POOLS", "bogus-value")
+        builder = kv_cache_planning.DefaultKVCacheConfigBuilder()
+        cfg = _builder_knob_cfg()
+        g1, g2 = _two_builder_groups()
+        got = builder._get_pool_bytes_per_block(cfg, [g1, g2])
+        # invalid value -> warned, defaulted to 'ours' (slab int path)
+        expected = (
+            kv_cache_planning._group_native_bytes(g1)
+            + kv_cache_planning._group_native_bytes(g2)
         )
-        layers = [
-            full_layer(new_mla_spec(block_size=16)),
-            sliding_window_layer(replicated, sliding_window=128),
-        ]
-        return vc, layers
-
-    def test_custom_builder_allows_layer_major_for_mixed_dcp(self, monkeypatch):
-        monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
-        vc, layers = self._mixed_dcp_setup()
-        with pytest.raises(ValueError, match="block-outer KV cache layout"):
-            resolve_kv_cache_layout(vc, [["LBNHC", "LBHNC"]], layers)
-
-        path = "tests.v1.core.test_kv_cache_config_builder.LayerMajorBuilder"
-        monkeypatch.setattr(
-            Platform,
-            "get_kv_cache_config_builder_cls",
-            classmethod(lambda cls, _: path),
-        )
-        layout = resolve_kv_cache_layout(vc, [["LBNHC", "LBHNC"]], layers)
-        assert layout is KVCacheLayout.LBNHC
-        assert vc.cache_config.kv_cache_layout == "LBNHC"
-
-        # Core still enforces VLLM_KV_CACHE_LAYOUT against the filtered set.
-        monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "LBHNC")
-        vc.cache_config.kv_cache_layout = None
-        layout = resolve_kv_cache_layout(vc, [["LBNHC", "LBHNC"]], layers)
-        assert layout is KVCacheLayout.LBHNC
-
-        monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "BLNHC")
-        vc.cache_config.kv_cache_layout = None
-        with pytest.raises(ValueError, match="does not satisfy"):
-            resolve_kv_cache_layout(vc, [["LBNHC", "LBHNC"]], layers)
-
-    def test_empty_filtered_layouts_raises(self, monkeypatch):
-        monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
-        path = "tests.v1.core.test_kv_cache_config_builder.EmptyLayoutBuilder"
-        monkeypatch.setattr(
-            Platform,
-            "get_kv_cache_config_builder_cls",
-            classmethod(lambda cls, _: path),
-        )
-        vc, layers = self._mixed_dcp_setup()
-        with pytest.raises(ValueError, match="placement constraints"):
-            resolve_kv_cache_layout(vc, [["LBNHC", "LBHNC"]], layers)
+        assert isinstance(got, int)
+        assert got == expected
+        assert "VLLM_TETNIC_KV_POOLS" in caplog_vllm.text

@@ -39,6 +39,15 @@ from vllm.platforms import current_platform
 
 DEFAULT_VOCAB_PADDING_SIZE = 64
 
+# Checkpoint dtypes that carry no scale storage of their own; copying them by
+# value into an unquantized table is silent corruption, not a lossy cast.
+_FLOAT8_DTYPES = (
+    torch.float8_e4m3fn,
+    torch.float8_e5m2,
+    torch.float8_e4m3fnuz,
+    torch.float8_e5m2fnuz,
+)
+
 
 class UnquantizedEmbeddingMethod(QuantizeMethodBase):
     """Unquantized method for embeddings."""
@@ -74,6 +83,11 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
             layer.cpu_linear = None
         elif current_platform.is_cuda() and isinstance(layer, ParallelLMHead):
             maybe_use_skinny_gemm(layer)
+        from vllm.model_executor.layers.sm70_dflash2_topk import (
+            maybe_prepare_sm70_lm_head,
+        )
+
+        maybe_prepare_sm70_lm_head(layer)
 
     def apply(
         self,
@@ -365,10 +379,13 @@ class VocabParallelEmbedding(PluggableLayer):
 
         # The fused kernel masks, shifts and gathers in one pass; it assumes a
         # plain row-major shard, so it only applies to unquantized weights.
+        # 1Cat 2.10 _C sidecar has no vocab_parallel_embedding (main added
+        # it later). Python mask+gather path is the SM70 fallback.
         self.use_fused_embedding = (
             self.tp_size > 1
             and current_platform.is_cuda()
             and isinstance(quant_method, UnquantizedEmbeddingMethod)
+            and hasattr(torch.ops._C, "vocab_parallel_embedding")
         )
 
         self.quant_method.create_weights(
@@ -504,6 +521,22 @@ class VocabParallelEmbedding(PluggableLayer):
     def weight_loader(self, param: Parameter, loaded_weight: torch.Tensor):
         output_dim = getattr(param, "output_dim", None)
         packed_dim = getattr(param, "packed_dim", None)
+
+        # Refuse fp8 checkpoint codes copied by value into a table that stores
+        # no scales: copy_weight_ converts float8 formats by value, so the raw
+        # fp8 bytes are reinterpreted as numbers and the weights are silently
+        # wrong (1Cat #1542, 1e73653c33).
+        if (
+            loaded_weight.dtype in _FLOAT8_DTYPES
+            and param.dtype not in _FLOAT8_DTYPES
+        ):
+            raise ValueError(
+                f"Cannot load float8 weight of dtype {loaded_weight.dtype} into "
+                f"an unquantized {param.dtype} vocabulary table: the values "
+                "would be converted by value, without scales, and silently "
+                "wrong. Quantize the embedding, or load a checkpoint whose "
+                "table dtype matches."
+            )
 
         # Parameters without an output dimension are copied onto all GPUs.
         if output_dim is None:

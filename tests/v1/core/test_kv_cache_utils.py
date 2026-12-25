@@ -23,6 +23,7 @@ from tests.v1.core.utils import (
     new_kv_cache_group,
     new_kv_cache_spec,
     new_mamba_layer,
+    new_mamba_spec,
     new_mla_spec,
     plan_kv_cache,
     sliding_window_layer,
@@ -61,12 +62,14 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_planning import (
     _pool_bytes_per_block,
     get_kv_cache_groups,
+    kv_cache_groups_tp_replicas,
 )
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     FreeKVCacheBlockQueue,
     KVCacheBlock,
     generate_block_hash_extra_keys,
+    generate_scheduler_kv_cache_config,
     get_kv_cache_capacity,
     get_max_concurrency_for_kv_cache_config,
     get_request_block_hasher,
@@ -79,6 +82,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
+    FullAttentionManager,
     HiSparseDeviceManager,
     HiSparseHostManager,
     HiSparseHotManager,
@@ -2164,6 +2168,142 @@ def test_allocate_with_lookahead():
     assert len(blocks.get_block_ids()[0]) == 2
 
 
+def test_generate_scheduler_kv_cache_config():
+    kv_cache_specs = {
+        "layer_1": new_kv_cache_spec(),
+        "layer_2": new_kv_cache_spec(head_size=128),
+    }
+    kv_cache_configs = [
+        KVCacheConfig(
+            num_blocks=10,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                KVCacheGroup(kv_cache_specs, FullAttentionManager.config(), 16),
+            ],
+        )
+    ]
+    scheduler_kv_cache_config = generate_scheduler_kv_cache_config(kv_cache_configs)
+    assert scheduler_kv_cache_config == kv_cache_configs[0]
+
+
+def _layer_configs(specs):
+    """Wrap bare specs as KVCacheLayerConfigs (mamba vs attention)."""
+    return {
+        n: (mamba_layer(s) if isinstance(s, MambaSpec) else full_layer(s))
+        for n, s in specs.items()
+    }
+
+
+def new_sliding_window_spec(block_size, num_kv_heads, head_size, dtype,
+                            sliding_window=None):
+    """AttentionSpec; sliding_window is manager-side, accepted-and-dropped."""
+    return AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        dtype=dtype,
+    )
+
+
+def _tensor_by_layer(kv_cache_config: KVCacheConfig) -> dict[str, KVCacheTensor]:
+    return {
+        layer_name: tensor
+        for tensor in kv_cache_config.kv_cache_tensors
+        for layer_name in tensor.layers
+    }
+
+
+def _layer_offset(tensor: KVCacheTensor, layer_name: str) -> int:
+    return tensor.offset + tensor.layers.index(layer_name) * tensor.layer_stride
+
+
+def test_get_kv_cache_config_mamba_hybrid_sharing_infeasible_no_indexer():
+    """Use the generic layout error when no kpool indexer is present."""
+    model_config = ModelConfig(max_model_len=8192)
+    vllm_config = VllmConfig(model_config=model_config)
+    vllm_config.cache_config.kv_cache_layout = "LBHNC"
+
+    kv_cache_spec: dict[str, KVCacheSpec] = {}
+    for i in range(27):
+        if i % 4 == 3 or i == 26:
+            kv_cache_spec[f"layers.{i}.attn"] = MLAAttentionSpec(
+                block_size=1024,
+                num_kv_heads=1,
+                head_size=576,
+                dtype=torch.bfloat16,
+            )
+        else:
+            kv_cache_spec[f"layers.{i}.linear_attn"] = new_mamba_spec(
+                shapes=((512, 1024),), dtypes=(torch.float32,)
+            )
+    mla_page = kv_cache_spec["layers.3.attn"].page_size_bytes
+    assert kv_cache_spec["layers.0.linear_attn"].page_size_bytes > mla_page
+
+    with pytest.raises(NotImplementedError, match="page size"):
+        kv_cache_planning.get_kv_cache_groups(vllm_config, _layer_configs(kv_cache_spec))
+
+
+def test_get_kv_cache_config_mamba_hybrid_sharing_no_indexer():
+    """Kimi-Linear-like: MLA without indexer layers, idx_stride == 0."""
+    model_config = ModelConfig(max_model_len=8192)
+    vllm_config = VllmConfig(model_config=model_config)
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+
+    # 20 mamba + 7 MLA layers -> G = ceil(20 / 7) = 3 groups of [7, 7, 6].
+    kv_cache_spec: dict[str, KVCacheSpec] = {}
+    for i in range(27):
+        if i % 4 == 3 or i == 26:
+            kv_cache_spec[f"layers.{i}.attn"] = MLAAttentionSpec(
+                block_size=1024,
+                num_kv_heads=1,
+                head_size=576,
+                dtype=torch.bfloat16,
+            )
+        else:
+            kv_cache_spec[f"layers.{i}.linear_attn"] = new_mamba_spec()
+    mla_page = kv_cache_spec["layers.3.attn"].page_size_bytes
+
+    groups = kv_cache_planning.get_kv_cache_groups(vllm_config, _layer_configs(kv_cache_spec))
+    mamba_groups = [
+        group for group in groups if any(isinstance(s, MambaSpec) for s in group.kv_cache_specs.values())
+    ]
+    assert len(groups) == 4
+    assert [len(group.layer_names) for group in mamba_groups] == [7, 7, 6]
+    for group in mamba_groups:
+        assert next(iter(group.kv_cache_specs.values())).page_size_bytes == mla_page
+
+    bytes_per_block = kv_cache_planning._pool_bytes_per_block(vllm_config, groups)
+    assert bytes_per_block == 7 * mla_page
+
+    kv_cache_config = kv_cache_planning.get_kv_cache_config_from_memory(
+        vllm_config, groups, bytes_per_block * 100 + 1
+    )
+    assert kv_cache_config.num_blocks == 100
+    # Each group has one tensor descriptor and all groups alias the same slots.
+    assert len(kv_cache_config.kv_cache_tensors) == 4
+    tensors = _tensor_by_layer(kv_cache_config)
+    mla_names = [f"layers.{i}.attn" for i in (*range(3, 27, 4), 26)]
+    for index, mla_name in enumerate(mla_names):
+        mla_offset = _layer_offset(tensors[mla_name], mla_name)
+        for group in mamba_groups:
+            if index < len(group.layer_names):
+                mamba_name = group.layer_names[index]
+                assert _layer_offset(tensors[mamba_name], mamba_name) == mla_offset
+    assert {t.size for t in kv_cache_config.kv_cache_tensors} == {bytes_per_block * 100}
+
+
+def new_mla_spec(cache_dtype_str=None, block_size: int = 16):
+    # head_size = kv_lora_rank(512) + qk_rope_head_dim(64) = 576
+    return MLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        max_tp_shards=1,
+        head_size=576,
+        dtype=torch.float32,
+        cache_dtype_str=cache_dtype_str,
+    )
+
+
 @pytest.mark.parametrize(
     "first_dtype,second_dtype,needs_zeroing",
     [
@@ -2487,6 +2627,145 @@ def test_request_with_prompt_embeds_and_mm_inputs(hash_fn: Callable[[Any], bytes
     assert block_hashes[1] == expected_hash2
 
 
+def test_unify_draft_does_not_raise_target_tokens():
+    """A 2×-byte DFlash draft page must not double FA tokens (Cycle 8/22)."""
+    target_spec = new_kv_cache_spec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.float16,
+    )
+    draft_spec = replace(
+        new_sliding_window_spec(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=64,
+            dtype=torch.float16,
+            sliding_window=1024,
+        ),
+        non_causal_multi_token_decode=True,
+    )
+    assert draft_spec.page_size_bytes == 2 * target_spec.page_size_bytes
+
+    unified = kv_cache_planning.unify_kv_cache_spec_page_size(
+        _layer_configs({"target_attn": target_spec, "draft_attn": draft_spec})
+    )
+    assert unified["target_attn"].spec.block_size == 16
+    assert unified["target_attn"].spec.page_size_bytes == target_spec.page_size_bytes
+    assert unified["draft_attn"].spec.block_size == 16
+    assert unified["draft_attn"].spec.page_size_bytes == draft_spec.page_size_bytes
+
+
+def test_independent_slabs_mixed_native_pages():
+    """Mixed native pages on LBNHC get one rectangular backing per group."""
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    model_config = ModelConfig(max_model_len=256)
+    vllm_config = VllmConfig(model_config=model_config)
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    target_spec = new_kv_cache_spec(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
+    )
+    draft_spec = replace(
+        new_sliding_window_spec(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=64,
+            dtype=torch.float16,
+            sliding_window=1024,
+        ),
+        non_causal_multi_token_decode=True,
+    )
+    groups = kv_cache_planning.get_kv_cache_groups(
+        vllm_config, _layer_configs({"target_attn": target_spec, "draft_attn": draft_spec})
+    )
+    assert {s.block_size for g in groups for s in g.kv_cache_specs.values()} == {16}
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    assert kv_cache_planning._groups_use_independent_slabs(groups, layout)
+
+    available = 8 * 1024 * 1024
+    cfg = kv_cache_planning.get_kv_cache_config_from_memory(
+        vllm_config, groups, available
+    )
+    backing_ids = {t.backing_id for t in cfg.kv_cache_tensors}
+    assert backing_ids == {0, 1}
+    sizes = {t.backing_id: t.size for t in cfg.kv_cache_tensors}
+    assert sizes[0] != sizes[1]
+
+    caches = allocate_kv_cache(cfg, torch.device("cpu"), layout, None)
+    assert "target_attn" in caches and "draft_attn" in caches
+    assert (
+        caches["target_attn"].untyped_storage().data_ptr()
+        != caches["draft_attn"].untyped_storage().data_ptr()
+    )
+
+
+def test_page_class_pools_share_fa_and_mamba_keep_draft_apart():
+    """FA + GDN (same page) share one pool; the 2x fp16 draft keeps its own.
+
+    2026-09-24 KV seat: per-group slabs pinned every GDN pool to one request,
+    so a second chat never got a block.
+    """
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=256))
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    vllm_config.cache_config.mamba_cache_mode = "align"
+    vllm_config.scheduler_config.max_num_seqs = 4
+    fa = new_kv_cache_spec(block_size=16, num_kv_heads=2, head_size=64)
+    gdn = new_mamba_spec(
+        block_size=16,
+        page_size_padded=fa.page_size_bytes,
+    )
+    draft = replace(
+        new_sliding_window_spec(
+            block_size=16, num_kv_heads=4, head_size=64,
+            dtype=torch.float32, sliding_window=32,
+        ),
+        non_causal_multi_token_decode=True,
+    )
+    assert draft.page_size_bytes == 2 * fa.page_size_bytes
+    groups = [new_kv_cache_group([f"gdn{i}.a", f"gdn{i}.b"], gdn) for i in range(3)] + [
+        new_kv_cache_group(["fa.a", "fa.b"], fa),
+        new_kv_cache_group(["draft"], draft),
+    ]
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    assert kv_cache_planning._groups_use_independent_slabs(groups, layout)
+
+    block = 2 * fa.page_size_bytes
+    cfg = kv_cache_planning.get_kv_cache_config_from_memory(
+        vllm_config, groups, 300 * block
+    )
+    by_layer = {t.layers[0]: t for t in cfg.kv_cache_tensors}
+    assert {by_layer[f"gdn{i}.a"].backing_id for i in range(3)} == {0}
+    assert by_layer["fa.a"].backing_id == 0
+    assert by_layer["draft"].backing_id == 1
+    # Only the shared pool is externally transferable; the draft slab is
+    # rebuilt by re-prefill after a host hit.
+    assert [g.enable_kv_transfer for g in cfg.kv_cache_groups] == [
+        True,
+        True,
+        True,
+        True,
+        False,
+    ]
+    shared = cfg.num_blocks_of(by_layer["fa.a"])
+    draft_n = cfg.num_blocks_of(by_layer["draft"])
+    assert cfg.num_blocks_of(by_layer["gdn0.a"]) == shared
+    # Draft: at least every seat at once (the exact ratio is an allocation
+    # implementation detail; the budget inequality below is the real gate).
+    # SWA seat: cdiv(min(31 + in_flight, 256), 16) + 1 = 17.
+    assert draft_n >= 4 * 17
+    assert shared * block + draft_n * draft.page_size_bytes <= 300 * block
+    # Short chats: 3 GDN groups x 9 + 1 FA page each; four must fit together.
+    assert shared >= 4 * (3 * 9 + 1)
+
+    caches = allocate_kv_cache(cfg, torch.device("cpu"), layout, None)
+    storage = {name: t.untyped_storage().data_ptr() for name, t in caches.items()}
+    assert storage["fa.a"] == storage["gdn0.a"] == storage["gdn2.b"]
+    assert storage["draft"] != storage["fa.a"]
+
+
 def test_unpadded_page_size_includes_per_token_head_scales():
     # Per-token-head quant carries inline fp32 scales that are carved from the
     # raw KV allocation, so they must be budgeted into the offload width. The
@@ -2615,6 +2894,300 @@ def test_mamba_group_requires_block_zeroing():
     config, _ = plan_kv_cache(vllm_config, [{"mamba": mamba_layer(mamba)}], [2**20])
 
     assert config.needs_kv_cache_zeroing
+
+
+def _spec_decode_grouping_config(method="dspark", model_type=None):
+    """Grouping config with an EAGLE-family speculative method enabled."""
+    return SimpleNamespace(
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        # Layout is not block-outermost: annotation tests must exercise the
+        # paginated multi-group path, not the block-outermost packed path
+        # (which splits state buckets to one state per group).
+        cache_config=SimpleNamespace(
+            get_resolved_kv_cache_layout=lambda: SimpleNamespace(
+                is_block_outermost=False
+            )
+        ),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type)),
+        speculative_config=SimpleNamespace(
+            method=method,
+            use_eagle=lambda: True,
+            use_eagle_block_drop=lambda: True,
+        ),
+    )
+
+
+def _draft_groups(vllm_config, specs, tag_draft=frozenset()):
+    """Group as ``get_kv_cache_configs`` does, then tag the draft groups.
+
+    Upstream c3de0b37e2 moved draft tagging out of ``get_kv_cache_groups``
+    into ``get_kv_cache_configs``; ``_annotate_draft_groups`` is that step.
+    ``tag_draft`` marks layer names the proposer tagged ``is_draft`` (a
+    layer-config field, never a spec field).
+    """
+    layer_configs = _layer_configs(specs)
+    if tag_draft:
+        layer_configs = {
+            name: replace(lc, is_draft=True) if name in tag_draft else lc
+            for name, lc in layer_configs.items()
+        }
+    groups = get_kv_cache_groups(vllm_config, layer_configs)
+    kv_cache_planning._annotate_draft_groups(vllm_config, layer_configs, groups)
+    return groups
+
+
+def _hybrid_specs_with_draft(draft: bool, draft_shares_target_spec: bool = False):
+    """A K3-shaped hybrid: MLA full attention + Mamba, optionally plus a
+    DSpark-style draft MLA layer marked non_causal_multi_token_decode.
+
+    The target's fp8 KV dtype is one difference from the draft on Kimi-K3
+    (target `--kv-cache-dtype fp8_e4m3`, draft `auto`). Pass
+    draft_shares_target_spec to match that dtype while retaining the draft
+    marker as a group boundary.
+    """
+    target_dtype = None if draft_shares_target_spec else "fp8_e4m3"
+    specs = {
+        "target.attn.0": new_mla_spec(block_size=64, cache_dtype_str=target_dtype),
+        "target.attn.1": new_mla_spec(block_size=64, cache_dtype_str=target_dtype),
+        "target.mamba.0": new_mamba_spec(block_size=64),
+        "target.mamba.1": new_mamba_spec(block_size=64),
+    }
+    if draft:
+        draft_spec = new_mla_spec(block_size=64)
+        specs["draft.attn.0"] = replace(draft_spec, non_causal_multi_token_decode=True)
+    return specs
+
+
+def test_draft_group_annotated_on_hybrid_general_path():
+    # A drafter's MLA layer carries non_causal_multi_token_decode, so its group
+    # is identifiable without keying off a model version.
+    groups = _draft_groups(
+        _spec_decode_grouping_config(), _hybrid_specs_with_draft(draft=True)
+    )
+
+    flagged = [g for g in groups if g.is_eagle_group]
+    assert len(flagged) == 1
+    assert "draft.attn.0" in flagged[0].layer_names
+
+
+def test_mamba_groups_never_flagged_even_when_draft_shares_a_group():
+    # Packed uniform-type groups can contain distinct target and draft layer
+    # specs; the combined group still holds volatile draft KV and must be
+    # flagged. What must never happen is a Mamba group being flagged: that
+    # widens its lookup window to two consecutive chunks, which align-mode
+    # checkpointing never produces, zeroing every lookup.
+    groups = _draft_groups(
+        _spec_decode_grouping_config(),
+        _hybrid_specs_with_draft(draft=True, draft_shares_target_spec=True),
+    )
+
+    for group in groups:
+        if "draft.attn.0" in group.layer_names:
+            assert group.is_eagle_group
+        if any(isinstance(s, MambaSpec) for s in group.kv_cache_specs.values()):
+            assert not group.is_eagle_group
+
+
+def test_draft_group_not_annotated_without_spec_decode():
+    # The marker alone must not flag anything; the eagle semantics only apply
+    # when a speculative method is actually enabled.
+    config = _spec_decode_grouping_config()
+    config.speculative_config = None
+    groups = _draft_groups(config, _hybrid_specs_with_draft(draft=True))
+
+    assert not any(g.is_eagle_group for g in groups)
+
+
+def test_unidentifiable_draft_with_mamba_warns(caplog_vllm):
+    # No group carries the draft marker, so consumers fall back to
+    # conservative behavior that silently breaks reuse for Mamba groups.
+    # That must at least be visible.
+    groups = _draft_groups(
+        _spec_decode_grouping_config(), _hybrid_specs_with_draft(draft=False)
+    )
+
+    assert not any(g.is_eagle_group for g in groups)
+    assert "no KV cache group could be identified as the draft model's" in (
+        caplog_vllm.text
+    )
+
+
+def test_unidentifiable_draft_without_mamba_does_not_warn(caplog_vllm):
+    # Pure-attention models degrade gracefully under the consumers'
+    # conservative fallback (a one-block hit drop at most), so the warning
+    # stays silent to avoid noise on every unannotated EAGLE deployment.
+    specs = {
+        "target.attn.0": new_mla_spec(block_size=64),
+        "target.attn.1": new_mla_spec(block_size=64),
+    }
+    groups = _draft_groups(_spec_decode_grouping_config(), specs)
+
+    assert not any(g.is_eagle_group for g in groups)
+    assert "could be identified as the draft model's" not in caplog_vllm.text
+
+
+def test_no_warning_when_draft_group_is_identified(caplog_vllm):
+    get_kv_cache_groups(
+        _spec_decode_grouping_config(),
+        _layer_configs(_hybrid_specs_with_draft(draft=True)),
+    )
+
+    assert "could be identified as the draft model's" not in caplog_vllm.text
+
+
+def new_swa_spec(block_size=64, sliding_window=2048, draft=False):
+    """DFlash2-shaped sliding-window spec (head_dim 128, not target 256)."""
+    return AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=4,
+        head_size=128,
+        dtype=torch.float16,
+        non_causal_multi_token_decode=draft,
+    )
+
+
+def test_dflash_swa_draft_group_annotated_on_hybrid():
+    # Qwen3.8-27B DFlash2: target FA + Mamba, draft is SWA with a different
+    # head_dim. The marker must identify that SWA group so consumers do not
+    # fall back to flagging Mamba (that zeros align-mode prefix hits).
+    specs = {
+        "target.attn.0": AttentionSpec(
+            block_size=64, num_kv_heads=2, head_size=256, dtype=torch.float16
+        ),
+        "target.attn.1": AttentionSpec(
+            block_size=64, num_kv_heads=2, head_size=256, dtype=torch.float16
+        ),
+        "target.mamba.0": new_mamba_spec(block_size=64),
+        "target.mamba.1": new_mamba_spec(block_size=64),
+        "draft.attn.0": new_swa_spec(draft=True),
+        "draft.attn.1": new_swa_spec(draft=True),
+    }
+    groups = _draft_groups(_spec_decode_grouping_config(method="dflash"), specs)
+
+    flagged = [g for g in groups if g.is_eagle_group]
+    assert flagged
+    assert all(
+        any(name.startswith("draft.attn") for name in g.layer_names) for g in flagged
+    )
+    for group in groups:
+        if any(
+            isinstance(spec, MambaSpec)
+            for spec in group.kv_cache_specs.values()
+        ):
+            assert not group.is_eagle_group
+            # Target mamba is 2 layers. Draft must not split that to group_size
+            # 1 (Cycle 8: 5 SWA → group_size 5 on a 16/48 hybrid).
+            assert len(group.layer_names) == 2
+
+
+def test_dflash_five_swa_does_not_set_target_group_size():
+    # Cycle 8: 5 draft SWA layers became min_num_layers, so the 16/48 hybrid
+    # was split to group_size 5 and the scheduler LCM jumped to 3296.
+    specs = {
+        **{
+            f"target.attn.{i}": AttentionSpec(
+                block_size=64, num_kv_heads=2, head_size=256, dtype=torch.float16
+            )
+            for i in range(16)
+        },
+        **{
+            f"target.mamba.{i}": new_mamba_spec(block_size=64)
+            for i in range(16)
+        },
+        **{f"draft.attn.{i}": new_swa_spec(draft=True) for i in range(5)},
+    }
+    groups = _draft_groups(_spec_decode_grouping_config(method="dflash"), specs)
+    fa_counts = [
+        sum(1 for n in g.layer_names if n.startswith("target.attn.")) for g in groups
+    ]
+    fa_counts = [c for c in fa_counts if c]
+    assert fa_counts
+    assert 5 not in fa_counts
+    assert max(fa_counts) == 16
+    draft_counts = [
+        sum(1 for n in g.layer_names if n.startswith("draft.attn."))
+        for g in groups
+        if g.is_eagle_group
+    ]
+    assert draft_counts == [5]
+
+
+def test_dflash_swa_draft_without_marker_warns(caplog):
+    specs = {
+        "target.attn.0": AttentionSpec(
+            block_size=64, num_kv_heads=2, head_size=256, dtype=torch.float16
+        ),
+        "target.mamba.0": new_mamba_spec(block_size=64),
+        "draft.attn.0": new_swa_spec(draft=False),
+    }
+    groups = _draft_groups(_spec_decode_grouping_config(method="dflash"), specs)
+    assert not any(g.is_eagle_group for g in groups)
+    assert "no KV cache group could be identified as the draft model's" in caplog.text
+
+
+def _qwen3_5_hybrid_specs(with_mtp_layer: bool, tagged: bool = False):
+    """Qwen3.5-shaped hybrid: repeating [GDN x3, full-attn x1] blocks, with
+    the MTP drafter's full-attn layer (spec-identical to the target's)
+    registered last. ``tagged``: the proposer marked it ``is_draft``."""
+    specs = {}
+    idx = 0
+    for _ in range(2):
+        for _ in range(3):
+            specs[f"model.layers.{idx}.linear_attn"] = new_mamba_spec()
+            idx += 1
+        specs[f"model.layers.{idx}.self_attn.attn"] = new_kv_cache_spec()
+        idx += 1
+    if with_mtp_layer:
+        # is_draft is a layer-config field, not a spec field; tagging happens
+        # in _draft_groups(tag_draft=...). ``tagged`` marks the caller's
+        # intent and is honoured at the _draft_groups call site.
+        specs["mtp.layers.0.self_attn.attn"] = new_kv_cache_spec()
+    return specs
+
+
+def test_qwen3_5_mtp_draft_group_annotated_on_hybrid_path(caplog_vllm):
+    # A hybrid mamba + full-attention model with an MTP drafter that is
+    # spec-indistinguishable from the target reaches the general multi-group
+    # path. The proposer's is_draft tag (upstream c3de0b37e2, which replaced
+    # the trailing-layer rule) must locate the draft group there so the Mamba
+    # groups are not swept up by the flag-all consumer fallback.
+    groups = _draft_groups(
+        _spec_decode_grouping_config(method="mtp", model_type="qwen3_5"),
+        _qwen3_5_hybrid_specs(with_mtp_layer=True, tagged=True),
+        tag_draft=frozenset({"mtp.layers.0.self_attn.attn"}),
+    )
+
+    flagged = [g for g in groups if g.is_eagle_group]
+    assert len(flagged) == 1
+    assert "mtp.layers.0.self_attn.attn" in flagged[0].layer_names
+    for group in groups:
+        if any(
+            isinstance(spec, MambaSpec)
+            for spec in group.kv_cache_specs.values()
+        ):
+            assert not group.is_eagle_group
+    assert "could be identified as the draft model's" not in caplog_vllm.text
+
+
+@pytest.mark.parametrize("method", ["eagle", "eagle3", "dspark"])
+def test_non_mtp_eagle_hybrid_still_warns(caplog_vllm, method):
+    # A drafter whose layer is neither tagged is_draft nor marked is
+    # unidentifiable on a hybrid model and must still warn.
+    groups = _draft_groups(
+        _spec_decode_grouping_config(method=method, model_type="qwen3_5"),
+        _qwen3_5_hybrid_specs(with_mtp_layer=True),
+    )
+
+    assert not any(g.is_eagle_group for g in groups)
+    assert "could be identified as the draft model's" in caplog_vllm.text
+
+
+_GQA_SPEC = AttentionSpec(
+    block_size=16, num_kv_heads=8, head_size=64, dtype=torch.float32
+)
+_GQA_SWA_SPEC = AttentionSpec(
+    block_size=16, num_kv_heads=8, head_size=64, dtype=torch.float32
+)
 
 
 def test_null_head_len():

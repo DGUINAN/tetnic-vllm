@@ -69,7 +69,24 @@ def is_uva_available() -> bool:
     # device-side view of pinned host memory is not coherent (the GPU reads a
     # stale snapshot), so treat UVA as unavailable and fall back to explicit
     # copies (see vllm.v1.conf_compute_utils).
+    if _uva_disabled_by_env():
+        return False
     return is_pin_memory_available() and not current_platform.is_confidential_compute()
+
+
+def _uva_disabled_by_env() -> bool:
+    """UVA host views need the GPU to address pinned host memory directly.
+
+    API-remoting GPU proxies (HAISHARE_PROXY_MODE=1 on rented shared GPUs)
+    give host and device different address spaces: kernels that read UVA
+    host views get wrong data, silently (Qwen4 garbage text on the rtx6000
+    rental, 12-12). VLLM_DISABLE_UVA=1 forces explicit copies anywhere else.
+    """
+    import os
+
+    return os.environ.get("VLLM_DISABLE_UVA") == "1" or (
+        os.environ.get("HAISHARE_PROXY_MODE") == "1"
+    )
 
 
 @cache

@@ -206,7 +206,14 @@ def build_offloading_config(
         kv_cache_config.hisparse_host_num_blocks is None
         and kv_cache_config.num_blocks > 0
     ):
-        # Scratch filtering must preserve the scheduler/worker allocation stride.
+        # Scratch groups are filtered from selected_groups; the allocation
+        # stride still includes them. Overlay: one tensor size is the total.
+        # Independent slabs: sum unique backing_id sizes.
+        backing_sizes: dict[int, int] = {}
+        for tensor in kv_cache_config.kv_cache_tensors:
+            backing_sizes[getattr(tensor, "backing_id", 0)] = tensor.size
+        total_gpu_kv_bytes = sum(backing_sizes.values())
+        worker_kv_bytes_per_block = total_gpu_kv_bytes // kv_cache_config.num_blocks
         # The scheduler and every worker size CPU chunks by the pipeline stage
         # with the largest blocks, so their chunk counts and row layouts match.
         worker_kv_bytes_per_block = kv_cache_config.max_stage_bytes_per_block

@@ -23,8 +23,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 )
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.soft_pin import soft_pin_steps
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.simple_kv_offload.host_settings import (
+    host_tier_settings,
+    log_host_tier_settings,
+)
 from vllm.v1.simple_kv_offload.host_buffer import parse_hugepage_size
 from vllm.v1.simple_kv_offload.manager import (
     BoundaryStoreStats,
@@ -67,6 +72,12 @@ _DISK_ONLY_KEYS = (
 
 class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
     """CPU KV cache offloading with custom kernel transfers and BlockPool LRU."""
+
+    @property
+    def external_hit_reprefill_tokens(self) -> int:
+        if self.scheduler_manager is None:
+            return 0
+        return self.scheduler_manager.rebuild_tail_tokens
 
     @property
     def requires_kv_delivery(self) -> bool:
@@ -131,7 +142,19 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         ):
             raise ValueError("num_cpu_blocks must be a positive integer")
 
-        lazy_offload = bool(extra_config.get("lazy_offload", False))
+        # kv_connector_extra_config wins; else VLLM_KV_HOST_MODE (HOST-TIER.md).
+        settings = host_tier_settings()
+        lazy_offload = bool(
+            extra_config.get("lazy_offload", settings.mode == "lazy")
+        )
+        if lazy_offload and soft_pin_steps() > 0:
+            # The lazy store walks the free list from a cursor; soft pin
+            # inserts ahead of the pinned segment, behind such a cursor.
+            raise ValueError(
+                "VLLM_PREEMPT_SOFT_PIN_STEPS > 0 needs the eager host tier "
+                "(VLLM_KV_HOST_MODE=eager)"
+            )
+        log_host_tier_settings(str(role.name).lower())
 
         kv_offload_backend = str(extra_config.get("kv_offload_backend", "cpu"))
         if kv_offload_backend not in VALID_KV_OFFLOAD_BACKENDS:
@@ -140,6 +163,11 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 f"expected one of {VALID_KV_OFFLOAD_BACKENDS}"
             )
         disk_mode = kv_offload_backend == "disk"
+        if disk_mode and settings.preempt_snapshot == "sync":
+            raise ValueError(
+                "VLLM_KV_HOST_PREEMPT_SNAPSHOT=sync needs the cpu offload "
+                "backend (the disk backend has no GPU-ordered store)"
+            )
         self._cache_hit_source = (
             CacheHitSource.DISK if disk_mode else CacheHitSource.HOST
         )
@@ -300,6 +328,13 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
 
     # --- Scheduler-side methods ---
 
+    def bind_kv_cache_manager(self, kv_cache_manager) -> None:
+        """Bind every transferable backing's GPU pool (page-class pools with
+        VLLM_KV_HOST_DRAFT=1 transfer the draft slab too)."""
+        self._kv_cache_manager = kv_cache_manager
+        if self.scheduler_manager is not None:
+            self.scheduler_manager.bind_gpu_pools(kv_cache_manager.coordinator)
+
     def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
         if self.scheduler_manager is not None:
             self.scheduler_manager.bind_gpu_block_pool(gpu_block_pool)
@@ -360,6 +395,28 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 request, block_ids
             )
         return False, None
+
+    def wants_preempt_state(self) -> bool:
+        return (
+            self.scheduler_manager is not None
+            and self.scheduler_manager.preempt_snapshot_enabled
+        )
+
+    def request_preempted(
+        self,
+        request: "Request",
+        block_ids: tuple[list[int], ...],
+        state_offloads: list[tuple[int, int, int]],
+    ) -> None:
+        if self.scheduler_manager is not None:
+            self.scheduler_manager.request_preempted(
+                request, block_ids, state_offloads
+            )
+
+    def has_pending_block_frees(self) -> bool:
+        if self.scheduler_manager is not None:
+            return self.scheduler_manager.has_preempt_snapshot_pins()
+        return False
 
     def has_pending_push_work(self) -> bool:
         if self.scheduler_manager is not None:

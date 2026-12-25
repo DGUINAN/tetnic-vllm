@@ -426,6 +426,26 @@ struct FP32Vec16 : public Vec<FP32Vec16> {
     return sum;
   }
 
+  // tetnic 2026-11-13: partial-lane ops the x86 header has (tail paths, e.g. dnnl_kernels.cpp int8 quant).
+  // Lanes >= elem_num keep this vector's values, like the masked AVX512 and looped AVX2 versions.
+  FP32Vec16 max(const FP32Vec16& b, const int elem_num) const {
+    FP32Vec16 r(*this);
+    for (int i = 0; i < elem_num && i < VEC_ELEM_NUM; ++i)
+      r.reg.val[i] = std::max(reg.val[i], b.reg.val[i]);
+    return r;
+  }
+
+  FP32Vec16 min(const FP32Vec16& b, const int elem_num) const {
+    FP32Vec16 r(*this);
+    for (int i = 0; i < elem_num && i < VEC_ELEM_NUM; ++i)
+      r.reg.val[i] = std::min(reg.val[i], b.reg.val[i]);
+    return r;
+  }
+
+  void save(float* ptr, const int elem_num) const {
+    for (int i = 0; i < elem_num && i < VEC_ELEM_NUM; ++i) ptr[i] = reg.val[i];
+  }
+
   void save(void* ptr) const { *reinterpret_cast<f32x16_t*>(ptr) = reg; }
 };
 
@@ -446,6 +466,38 @@ struct INT8Vec64 {
 
  private:
   int8_t data_[VEC_ELEM_NUM];
+};
+
+// tetnic 2026-11-13: scalar INT32Vec16 / INT8Vec16 (the x86 header has them; the x86-64 baseline tier needs them).
+struct INT32Vec16 : public Vec<INT32Vec16> {
+  constexpr static int VEC_ELEM_NUM = 16;
+  int32_t val[VEC_ELEM_NUM];
+
+  explicit INT32Vec16(const void* data_ptr) { std::memcpy(val, data_ptr, sizeof(val)); }
+
+  void save(int32_t* ptr) const { std::memcpy(ptr, val, sizeof(val)); }
+
+  void save(int32_t* ptr, const int elem_num) const {
+    for (int i = 0; i < elem_num && i < VEC_ELEM_NUM; ++i) ptr[i] = val[i];
+  }
+};
+
+struct INT8Vec16 : public Vec<INT8Vec16> {
+  constexpr static int VEC_ELEM_NUM = 16;
+  int8_t val[VEC_ELEM_NUM];
+
+  // Round half to even (default FP environment), then keep the low 8 bits, as
+  // _mm512_cvt_roundps_epi32(TO_NEAREST_INT) + _mm512_cvtepi32_epi8 do. Callers clamp to int8 range first.
+  explicit INT8Vec16(const FP32Vec16& vec) {
+    for (int i = 0; i < VEC_ELEM_NUM; ++i)
+      val[i] = static_cast<int8_t>(static_cast<int32_t>(std::nearbyint(vec.reg.val[i])));
+  }
+
+  void save(int8_t* ptr) const { std::memcpy(ptr, val, sizeof(val)); }
+
+  void save(int8_t* ptr, const int elem_num) const {
+    for (int i = 0; i < elem_num && i < VEC_ELEM_NUM; ++i) ptr[i] = val[i];
+  }
 };
 
 template <typename T>

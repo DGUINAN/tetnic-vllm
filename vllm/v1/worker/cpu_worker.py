@@ -70,7 +70,9 @@ class CPUWorker(Worker):
             )
             memory_node = allowed_memory_nodes[0]
 
-        torch.ops._C.init_cpu_memory_env([memory_node])
+        torch.ops._C.init_cpu_memory_env(
+            _memory_nodes(local_rank, memory_node, allowed_memory_nodes)
+        )
 
         memory_status = get_memory_node_info(memory_node)
         memory_fraction = vllm_config.cache_config.resolved_gpu_memory_utilization
@@ -288,3 +290,48 @@ class CPUWorker(Worker):
             language_model=self.compilation_config.compilation_time,
             encoder=self.compilation_config.encoder_compilation_time,
         )
+
+
+def _parse_cpulist(text: str) -> list[int]:
+    cpus: list[int] = []
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        lo, _, hi = part.partition("-")
+        cpus.extend(range(int(lo), int(hi or lo) + 1))
+    return cpus
+
+
+def _memory_nodes(
+    local_rank: int, first_cpu_node: int, allowed_nodes: list[int]
+) -> list[int]:
+    """NUMA nodes this worker's memory is bound to (tetnic, 2026-11-14).
+
+    Upstream binds to the node of the first allowed CPU only. With threads
+    bound across several nodes (e.g. 4 cores in each COD cluster on Haswell)
+    that put every weight behind one node's memory channels. Knob
+    VLLM_CPU_MEMORY_NODES: "auto" (default) = the nodes of the CPUs in
+    VLLM_CPU_OMP_THREADS_BIND for this rank (interleaved when more than one),
+    "first" = upstream behaviour, or an explicit list such as "0,1".
+    """
+    mode = os.environ.get("VLLM_CPU_MEMORY_NODES", "auto").strip()
+    if mode == "first":
+        return [first_cpu_node]
+    if mode != "auto":
+        nodes = [n for n in _parse_cpulist(mode) if n in allowed_nodes]
+        return nodes or [first_cpu_node]
+    bind = os.environ.get("VLLM_CPU_OMP_THREADS_BIND", "auto")
+    if bind in ("auto", "nobind", "all", ""):
+        return [first_cpu_node]
+    parts = bind.split("|")
+    cpus = set(_parse_cpulist(parts[min(local_rank, len(parts) - 1)]))
+    nodes = []
+    for node in sorted(allowed_nodes):
+        try:
+            with open(f"/sys/devices/system/node/node{node}/cpulist") as f:
+                if cpus & set(_parse_cpulist(f.read())):
+                    nodes.append(node)
+        except OSError:
+            continue
+    return nodes or [first_cpu_node]

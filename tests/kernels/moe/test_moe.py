@@ -1417,7 +1417,7 @@ def marlin_moe_generate_valid_test_cases():
     return cases
 
 
-@dataclass(slots=True)
+@dataclass
 class MarlinMoEWeightData:
     w_ref: torch.Tensor
     qweight: torch.Tensor

@@ -416,6 +416,7 @@ class OpenAIServingResponses(GenerateBaseServing):
                 else await self._get_trace_headers(raw_request.headers)
             )
             session_id = self._get_session_id(request, raw_request)
+            access_key_id = self._get_access_key_id(request)
             data_parallel_rank = self._get_data_parallel_rank(raw_request)
 
             chat_template_kwargs = self.online_renderer.effective_chat_template_kwargs(
@@ -496,6 +497,7 @@ class OpenAIServingResponses(GenerateBaseServing):
                 priority=self._get_priority(request, raw_request),
                 trace_headers=trace_headers,
                 session_id=session_id,
+                access_key_id=access_key_id,
                 data_parallel_rank=data_parallel_rank,
                 reasoning_parser_kwargs=reasoning_parser_kwargs,
                 reasoning_ended=True if request._grammar_from_parser else None,
@@ -650,6 +652,7 @@ class OpenAIServingResponses(GenerateBaseServing):
                 trace_headers=trace_headers,
                 priority=priority,
                 session_id=session_id,
+                access_key_id=access_key_id,
                 data_parallel_rank=data_parallel_rank,
                 reasoning_parser_kwargs=reasoning_parser_kwargs,
                 reasoning_ended=reasoning_ended,

@@ -501,6 +501,11 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
 
 
 class Qwen4ExpModel(EagleModelMixin, nn.Module):
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        """DFlash2/EAGLE-3 aux states: the tapped layers expose their aux hidden
+        state (hc_mean), read from ``aux_hidden_state_layers`` by forward()."""
+        self.aux_hidden_state_layers = tuple(layers)
+
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
     supports_aux_hidden_states_over_pp = False
     _aux_hidden_state_source: str = "hc_mean"
@@ -1068,6 +1073,13 @@ class Qwen4ExpForCausalLM(
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.model.set_aux_hidden_state_layers(layers)
+
+    def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        n = len(self.model.layers)
+        return (2, n // 2, n - 3)
+
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
         return self.model._mtp_hidden_buffer
 
@@ -1254,6 +1266,13 @@ class Qwen4ExpForConditionalGeneration(
         if deepstack_input_embeds is not None:
             self._set_deepstack_input_embeds(deepstack_input_embeds)
         return inputs_embeds
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.language_model.model.set_aux_hidden_state_layers(layers)
+
+    def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        n = len(self.language_model.model.layers)
+        return (2, n // 2, n - 3)
 
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
         return self.language_model.get_mtp_target_hidden_states()

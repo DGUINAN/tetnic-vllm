@@ -349,9 +349,14 @@ def _copy_mamba_state_block(
     # a positional state (conv_width < 0) holds every speculative token's entry
     # in its one block, so it is copied from src_col whatever was accepted.
     # Body u64 range is partitioned across TEMPORAL_TILES CTAs to keep the
-    # SMs filled at small batch.
-    src_bias = tl.where(conv_width < 0, 0, token_bias)
-    actual_src_block_id = tl.load(block_table_base + src_col + src_bias).to(tl.int64)
+    # SMs filled at small batch. conv_width < 0 marks a --gdn-recover-state
+    # temporal state: there are no per-draft slots, the committed state is
+    # already in bt[src_col].
+    # (Ours keeps the name token_bias: it is the kernel parameter and is used
+    # unchanged at :271/:279/:315/:319 in this file; upstream's local rename to
+    # src_bias exists only at this one site.)
+    token_bias = tl.where(conv_width < 0, 0, token_bias)
+    actual_src_block_id = tl.load(block_table_base + src_col + token_bias).to(tl.int64)
     src_addr = state_base_addr + actual_src_block_id * state_block_stride
     # Use natural block data size (inner_size * elem_size), NOT
     # state_block_stride which is the page stride and can exceed the
@@ -479,6 +484,11 @@ def postprocess_mamba_fused_kernel(
 
     # Skip no-op self-copy.
     if src_block_idx == dest_block_idx and accept_token_bias == 0:
+        return
+
+    # --gdn-recover-state temporal state: the runner commit already wrote the
+    # boundary state into the destination block.
+    if tl.load(state_conv_widths_ptr + state_idx) < 0:
         return
 
     if SKIP_TEMPORAL_STATE_COPY:
@@ -700,6 +710,11 @@ def get_mamba_groups(kv_cache_config: KVCacheConfig) -> dict[MambaSpec, list[int
     return {spec: sorted(ids) for spec, ids in mamba_groups.items()}
 
 
+def num_state_copies(copy_funcs: "MambaStateCopyFuncsByType", mamba_spec: MambaSpec) -> int:
+    """How many states of a layer with this spec are copied: the copyable prefix (tetnic)."""
+    return min(len(copy_funcs[mamba_spec.mamba_type]), len(mamba_spec.shapes))
+
+
 def validate_mamba_state_copy_funcs(
     mamba_groups: dict[MambaSpec, list[int]],
     copy_funcs: MambaStateCopyFuncsByType,
@@ -709,10 +724,11 @@ def validate_mamba_state_copy_funcs(
             f"missing state copy funcs for {mamba_spec.mamba_type}"
         )
         state_copy_funcs = copy_funcs[mamba_spec.mamba_type]
-        assert 0 < len(state_copy_funcs) <= len(mamba_spec.shapes), (
-            f"{mamba_spec.mamba_type} declares {len(mamba_spec.shapes)} states, "
-            f"but provides {len(state_copy_funcs)} state copy funcs; expected "
-            "a non-empty copyable prefix"
+        # tetnic: groups that share a mamba type may hold different numbers of states (Flash-Next's GDN group: 2,
+        # its indexer + PLE group: 5). Each group copies the first min(len(funcs), len(states)): the "copyable
+        # prefix" contract, also when the type's list is longer than this group's states.
+        assert len(state_copy_funcs) > 0, (
+            f"{mamba_spec.mamba_type} provides no state copy funcs; expected a non-empty copyable prefix"
         )
 
 
@@ -733,7 +749,10 @@ def _get_mamba_gpu_state_copy_funcs(
     layer: Any,
     copy_funcs: MambaStateCopyFuncsByType,
 ) -> MambaStateCopyFuncs:
-    state_copy_funcs = copy_funcs[spec.mamba_type]
+    # tetnic: each group's copyable prefix (num_state_copies): groups sharing a
+    # mamba type may hold different numbers of states (Flash-Next).
+    state_copy_funcs = copy_funcs[spec.mamba_type][: num_state_copies(copy_funcs, spec)]
+    # upstream: the SSM scale page count, used by the replayssm/return paths below.
     scale_pages = _mamba2_ssm_scale_pages(spec)
     if isinstance(layer, MambaBase) and layer.use_replayssm_trackers:
         if (
@@ -1045,9 +1064,26 @@ class MambaSpecDecodeGPUContext:
                         # which gives the correct byte count even when the
                         # state tensor is as_strided with padded page strides
                         # (state_block_stride would be the page size, too big).
-                        self.state_conv_widths[idx] = (
-                            -1 if copy_func is get_positional_copy_spec else 0
+                        # tetnic: GDN --gdn-recover-state detection stays ours —
+                        # get_positional_copy_spec is registered by zaya, NOT by
+                        # GDN (measured: only vllm/models/zaya/nvidia/model.py
+                        # imports it), so upstream's copy_func test would not
+                        # fire for GDN recover mode. Upstream moved
+                        # num_speculative_blocks from MambaSpec to
+                        # MambaManager.Params (per KV-cache group); ours reads
+                        # it from there.
+                        recover = (
+                            mamba_spec.mamba_type == MambaAttentionBackendEnum.GDN_ATTN
+                            and cast(
+                                MambaManager.Params,
+                                kv_cache_group.manager_config.params,
+                            ).num_speculative_blocks
+                            == 0
                         )
+                        # upstream's positional-copy detection, kept for the
+                        # backends that DO register it (zaya).
+                        positional = copy_func is get_positional_copy_spec
+                        self.state_conv_widths[idx] = -1 if (recover or positional) else 0
                         self.state_inner_sizes[idx] = (
                             state[0].numel() if state.dim() > 1 else 1
                         )

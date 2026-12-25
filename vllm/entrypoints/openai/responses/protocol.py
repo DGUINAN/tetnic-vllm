@@ -66,6 +66,7 @@ from pydantic import (
 )
 from typing_extensions import TypeAliasType
 
+import vllm.envs as envs
 from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import (
     PRIORITY_MAX,
@@ -859,13 +860,28 @@ class ResponsesRequest(OpenAIBaseModel):
             )
 
         if (repetition_penalty := self.repetition_penalty) is None:
-            repetition_penalty = default_sampling_params.get("repetition_penalty", 1.0)
+            # 1Cat #1564 (credit 1Cat 90000203bb): greedy (temp<1e-5)
+            # requests neutralize unset penalties (presence/frequency ->
+            # 0.0, repetition -> 1.0): penalties modify logits *before*
+            # the argmax, so a non-neutral server default would shift the
+            # greedy choice; gated behind envs.VLLM_GREEDY_NEUTRAL_PENALTIES (default on).
+            repetition_penalty = (
+                1.0
+                if envs.VLLM_GREEDY_NEUTRAL_PENALTIES and temperature < 1e-5
+                else default_sampling_params.get("repetition_penalty", 1.0)
+            )
 
         if (presence_penalty := self.presence_penalty) is None:
-            presence_penalty = default_sampling_params.get("presence_penalty", 0.0)
+            presence_penalty = (
+                0.0 if envs.VLLM_GREEDY_NEUTRAL_PENALTIES and temperature < 1e-5
+                else default_sampling_params.get("presence_penalty", 0.0)
+            )
 
         if (frequency_penalty := self.frequency_penalty) is None:
-            frequency_penalty = default_sampling_params.get("frequency_penalty", 0.0)
+            frequency_penalty = (
+                0.0 if envs.VLLM_GREEDY_NEUTRAL_PENALTIES and temperature < 1e-5
+                else default_sampling_params.get("frequency_penalty", 0.0)
+            )
 
         if (skip_special_tokens := self.skip_special_tokens) is None:
             skip_special_tokens = default_sampling_params.get(

@@ -21,7 +21,10 @@ from vllm.v1.attention.backends.short_conv_attn import (
 )
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+from vllm.v1.worker.gpu.attn_utils import (
+    build_attn_metadata,
+    compute_common_gdn_attn_metadata,
+)
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
@@ -42,7 +45,9 @@ from vllm.v1.worker.utils import AttentionGroup
 class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
     is_prefilling: torch.Tensor
     num_accepted_tokens: torch.Tensor | None = None
+    spec_state_slot_selectors: torch.Tensor | None = None
     num_decode_draft_tokens_cpu: torch.Tensor | None = None
+    common_gdn_metadata: Any = None
     mamba_prefill_checkpoints: Mapping[int, dict[int, tuple[int, int]]] | None = None
 
     def get_extra_common_attn_kwargs(
@@ -70,14 +75,20 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
             ),
         ):
             return {}
-        return {
+        kwargs: dict[str, Any] = {
             "num_accepted_tokens": None
             if self.num_accepted_tokens is None
             else self.num_accepted_tokens[:num_reqs],
+            "spec_state_slot_selectors": None
+            if self.spec_state_slot_selectors is None
+            else self.spec_state_slot_selectors[:num_reqs],
             "num_decode_draft_tokens_cpu": None
             if self.num_decode_draft_tokens_cpu is None
             else self.num_decode_draft_tokens_cpu[:num_reqs],
         }
+        if isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder):
+            kwargs["common_gdn_metadata"] = self.common_gdn_metadata
+        return kwargs
 
 
 class MambaHybridModelState(DefaultModelState):
@@ -113,7 +124,10 @@ class MambaHybridModelState(DefaultModelState):
                 self.max_num_reqs, dtype=torch.bool, device=self.device
             )
         self.recoverssm = (
-            RecoverSSMState() if self.cache_config.use_kda_recoverssm else None
+            RecoverSSMState()
+            if self.cache_config.use_kda_recoverssm
+            or self.cache_config.gdn_recover_state
+            else None
         )
         if self.prefix_caching or self._use_replayssm_trackers:
             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
@@ -316,6 +330,19 @@ class MambaHybridModelState(DefaultModelState):
             )
             num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
 
+        common_gdn_metadata = None
+        if (
+            not for_capture
+            and num_decode_draft_tokens_cpu is not None
+            and self.vllm_config.num_speculative_tokens > 0
+        ):
+            common_gdn_metadata = compute_common_gdn_attn_metadata(
+                num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
+                query_start_loc=input_batch.query_start_loc,
+                query_start_loc_cpu=query_start_loc_cpu,
+                num_spec=int(self.vllm_config.num_speculative_tokens),
+            )
+
         if self.prefix_caching:
             ctx = self._mamba_ctx
             assert ctx is not None
@@ -345,6 +372,7 @@ class MambaHybridModelState(DefaultModelState):
             is_prefilling=is_prefilling,
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
+            common_gdn_metadata=common_gdn_metadata,
             mamba_prefill_checkpoints=input_batch.mamba_prefill_checkpoints,
         )
         attn_metadata = build_attn_metadata(

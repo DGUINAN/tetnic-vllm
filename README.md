@@ -1,3 +1,32 @@
+# Prostetnic (tetnic)
+
+**tetnic** is [vLLM](https://github.com/vllm-project/vllm) `main` with
+first-class **NVIDIA V100 (SM70)** support and a KV-cache core rewritten in
+C++. See **[TETNIC.md](TETNIC.md)** for what it adds, measured results and how
+to run it.
+
+### Credits
+
+tetnic stands on the work of these projects; thank you.
+
+- **[1Cat-vLLM](https://github.com/1CatAI/1Cat-vLLM)**: the V100 port this
+  work grew out of. Its FlashAttention-V100 integration, DFlash2 speculative
+  decoding for SM70, SM70 GDN (gated delta net) kernels, TurboMind FP8/W8A16
+  GEMMs for Volta, FlashQLA SM70 TileLang prefill and many V100 fixes are the
+  foundation of tetnic's V100 support. Parts are vendored or rewritten from
+  intent here, with attribution in each directory and in [NOTICE](NOTICE).
+- **[vLLM](https://github.com/vllm-project/vllm)**: the git ancestor of this
+  repository.
+- **FlashQLA** (Qwen team, Alibaba Group; MIT), carried by 1Cat:
+  `vllm/third_party/flash_qla`.
+- **[lmdeploy / TurboMind](https://github.com/InternLM/lmdeploy)** (Apache-2.0),
+  via 1Cat: SM70 GEMM kernels.
+- **FlashAttention-V100** (D. Skryabin; BSD-3): `flash-attention-v100/`.
+- **Authors of this first codebase:** Daniel Guinan (founder), with Grok (xAI)
+  and Claude Opus 5.5 (Anthropic) as co-authors.
+
+---
+
 <!-- markdownlint-disable MD001 MD041 -->
 <p align="center">
   <picture>

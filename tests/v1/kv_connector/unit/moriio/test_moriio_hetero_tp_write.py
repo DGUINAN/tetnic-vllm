@@ -73,7 +73,7 @@ KEY_DIM, V_HEADS, V_DIM, K_DIM, CONV_ROWS = 4, 4, 2, 2, 2
 NVFP4_HEAD_SIZE = 32
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class Layer:
     name: str
     kind: str  # "full", "swa", "mla", "nvfp4", "nvfp4_by_head" or "mamba"
@@ -259,7 +259,7 @@ def _mamba_shard(slot: torch.Tensor, tp_rank: int, tp_size: int) -> tuple:
     return torch.cat(parts), ssm[tp_rank * heads : (tp_rank + 1) * heads].reshape(-1)
 
 
-@dataclass(slots=True)
+@dataclass
 class Rank:
     tp_rank: int
     tp_size: int

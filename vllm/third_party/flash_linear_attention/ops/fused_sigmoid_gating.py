@@ -7,6 +7,8 @@
 # the following copyright notice:
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 
+import os
+
 import torch
 
 from vllm.triton_utils import tl, triton
@@ -18,6 +20,8 @@ from vllm.triton_utils import tl, triton
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
         "IS_CONTINUOUS_BATCHING": lambda args: args["ssm_state_indices"] is not None,
         "IS_SPEC_DECODING": lambda args: args["num_accepted_tokens"] is not None,
+        "HAS_H0_INDICES": lambda args: args["h0_state_indices"] is not None,
+        "HAS_SEQ_LENS": lambda args: args["seq_lens"] is not None,
     }
 )
 @triton.jit(do_not_specialize=["N", "T"])
@@ -37,6 +41,8 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     cu_seqlens,
     ssm_state_indices,
     num_accepted_tokens,
+    h0_state_indices,
+    seq_lens,
     scale,
     N: tl.int64,  # num of sequences
     T: tl.int64,  # num of tokens
@@ -59,6 +65,10 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     IS_CONTINUOUS_BATCHING: tl.constexpr,
     IS_SPEC_DECODING: tl.constexpr,
     IS_KDA: tl.constexpr,
+    HAS_H0_INDICES: tl.constexpr,
+    HAS_SEQ_LENS: tl.constexpr,
+    STORE_STATES: tl.constexpr,
+    STORE_FINAL_TO_H0: tl.constexpr,
 ):
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
@@ -70,6 +80,9 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         )
         all = T
         T = eos - bos
+        if HAS_SEQ_LENS:
+            # Recover-state commit: replay only the accepted prefix.
+            T = tl.minimum(T, tl.load(seq_lens + i_n).to(tl.int64))
     else:
         bos, eos = i_n * T, i_n * T + T
         all = B * T
@@ -102,7 +115,12 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
 
     b_h = tl.zeros([BV, BK], dtype=tl.float32)
     if USE_INITIAL_STATE:
-        if IS_CONTINUOUS_BATCHING:
+        if HAS_H0_INDICES:
+            h0_idx = tl.load(h0_state_indices + i_n).to(tl.int64)
+            if h0_idx <= 0:
+                return
+            p_h0 = h0 + h0_idx * stride_init_state_token
+        elif IS_CONTINUOUS_BATCHING:
             if IS_SPEC_DECODING:
                 i_t = tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1
             else:
@@ -157,20 +175,21 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
 
         # keep the states for multi-query tokens
-        if INPLACE_FINAL_STATE:
-            # Load state index and check for invalid entries
-            final_state_idx = tl.load(
-                ssm_state_indices + i_n * stride_indices_seq + i_t
-            ).to(tl.int64)
-            # Only store if state index is valid (not NULL_BLOCK_ID=0)
-            if final_state_idx > 0:
-                p_ht = ht + final_state_idx * stride_final_state_token
+        if STORE_STATES:
+            if INPLACE_FINAL_STATE:
+                # Load state index and check for invalid entries
+                final_state_idx = tl.load(
+                    ssm_state_indices + i_n * stride_indices_seq + i_t
+                ).to(tl.int64)
+                # Only store if state index is valid (not NULL_BLOCK_ID=0)
+                if final_state_idx > 0:
+                    p_ht = ht + final_state_idx * stride_final_state_token
+                    p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
+                    tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+            else:
+                p_ht = ht + (bos + i_t) * stride_final_state_token
                 p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
                 tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
-        else:
-            p_ht = ht + (bos + i_t) * stride_final_state_token
-            p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
-            tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
         # Update pointers for next timestep
         p_q += H * K
@@ -179,6 +198,51 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         p_v += HV * V
         p_b += HV
         p_a += HV
+
+    if STORE_FINAL_TO_H0:
+        p_hf = h0 + h0_idx * stride_init_state_token
+        p_hf = p_hf + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
+        tl.store(p_hf, b_h.to(p_hf.dtype.element_ty), mask=mask_h)
+
+
+def _parse_update_tile(raw: str) -> str | tuple[int, int] | None:
+    raw = raw.strip().lower()
+    if raw in ("", "default"):
+        return None
+    if raw == "auto":
+        return "auto"
+    try:
+        bv, warps = (int(x) for x in raw.split(","))
+    except ValueError as e:
+        raise ValueError(
+            f"VLLM_GDN_UPDATE_TILE={raw!r}: use default, auto or 'BV,num_warps'"
+        ) from e
+    if bv not in (4, 8, 16, 32) or warps not in (1, 2, 4, 8):
+        raise ValueError(f"VLLM_GDN_UPDATE_TILE={raw!r}: BV in 4/8/16/32, warps 1/2/4/8")
+    return bv, warps
+
+
+# tetnic knob (1Cat #1291 intent: small decode/verify batches leave the GPU
+# under-filled with BV32 tiles). default = upstream tiles; auto = one warp per
+# CTA and the largest BV that still gives >= 512 CTAs (V/BV * N * HV), upstream
+# tiles when that would be BV32; or an explicit "BV,num_warps".
+# tests_lab/bench_gdn_update_tile.py, TP=2 (HV 24), graph replay: auto vs
+# default N=1 1.27x (BV4), N=2 1.10x (BV8), N=3 1.22x (BV16), N=4 1.14x (BV16).
+_UPDATE_TILE = _parse_update_tile(os.environ.get("VLLM_GDN_UPDATE_TILE", "default"))
+
+
+_AUTO_MIN_CTAS = 512
+
+
+def _update_tile(n: int, hv: int, v: int) -> tuple[int, int] | None:
+    if _UPDATE_TILE is None:
+        return None
+    if _UPDATE_TILE == "auto":
+        for bv in (16, 8, 4):
+            if triton.cdiv(v, bv) * n * hv >= _AUTO_MIN_CTAS:
+                return (bv, 1) if triton.cdiv(v, 2 * bv) * n * hv < _AUTO_MIN_CTAS else None
+        return 4, 1
+    return _UPDATE_TILE
 
 
 def fused_sigmoid_gating_delta_rule_update(
@@ -199,21 +263,38 @@ def fused_sigmoid_gating_delta_rule_update(
     num_accepted_tokens: torch.Tensor | None = None,
     use_qk_l2norm_in_kernel: bool = False,
     is_kda: bool = False,
+    store_states: bool = True,
+    h0_state_indices: torch.Tensor | None = None,
+    seq_lens: torch.Tensor | None = None,
+    final_state_to_h0: bool = False,
     beta_scale: float = 1.0,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
     This function uses a single fused kernel that combines both sigmoid gating
     computation and the recurrent delta rule update for better performance.
+
+    Recover-state spec decode (``--gdn-recover-state``) uses three options
+    that are off by default:
+    - ``store_states=False``: verify writes no state (outputs only).
+    - ``h0_state_indices`` [N]: read the initial state from this block
+      instead of ``ssm_state_indices``, which then only picks write targets.
+      With ``final_state_to_h0=True`` the state after the last processed
+      token is written back to that block.
+    - ``seq_lens`` [N]: with ``cu_seqlens``, process only the first
+      ``seq_lens[i]`` tokens of sequence ``i`` (the accepted prefix).
     """
     B, T, H, K, V = *k.shape, v.shape[-1]
     HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     BK, BV = triton.next_power_of_2(K), min(triton.next_power_of_2(V), 32)
-    NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
-    assert NK == 1, "NK > 1 is not supported yet"
     num_stages = 3
     num_warps = 4
+    tile = _update_tile(N, HV, V)
+    if tile is not None:
+        BV, num_warps = min(tile[0], BV), tile[1]
+    NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
+    assert NK == 1, "NK > 1 is not supported yet"
 
     if cu_seqlens is not None and q.shape[0] != 1:
         raise ValueError(
@@ -221,6 +302,9 @@ def fused_sigmoid_gating_delta_rule_update(
             f" when using `cu_seqlens`. Please flatten variable-length"
             f" inputs before processing."
         )
+    assert not final_state_to_h0 or (
+        h0_state_indices is not None and inplace_final_state
+    ), "final_state_to_h0 writes in place to h0_state_indices"
     if scale is None:
         scale = k.shape[-1] ** -0.5
     else:
@@ -259,6 +343,8 @@ def fused_sigmoid_gating_delta_rule_update(
         cu_seqlens=cu_seqlens,
         ssm_state_indices=ssm_state_indices,
         num_accepted_tokens=num_accepted_tokens,
+        h0_state_indices=h0_state_indices,
+        seq_lens=seq_lens,
         scale=scale,
         N=N,
         T=T,
@@ -277,6 +363,8 @@ def fused_sigmoid_gating_delta_rule_update(
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         BETA_SCALE=beta_scale,
         IS_KDA=is_kda,
+        STORE_STATES=store_states,
+        STORE_FINAL_TO_H0=final_state_to_h0,
         num_warps=num_warps,
         num_stages=num_stages,
     )

@@ -43,6 +43,21 @@ def __getattr__(name: str) -> Any:
                 Qwen4ExpForConditionalGeneration,
             )
             from .xpu.mtp import Qwen4ExpMTP
+        elif not (
+            current_platform.is_cuda()
+            or current_platform.is_rocm()
+            or current_platform.is_tpu()
+            or current_platform.is_xpu()
+        ):
+            # Vulkan plugin: shared model code, torch helpers.
+            from .cpu import install
+
+            install()
+            from .nvidia.model import (
+                Qwen4ExpForCausalLM,
+                Qwen4ExpForConditionalGeneration,
+            )
+            from .nvidia.mtp import Qwen4ExpMTP
         elif current_platform.is_rocm():
             from .amd.model import (
                 Qwen4ExpForCausalLM,

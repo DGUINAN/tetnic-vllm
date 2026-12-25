@@ -11,9 +11,9 @@ import threading
 import time
 import weakref
 from collections.abc import Sized
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
-from multiprocessing import shared_memory
+from multiprocessing import resource_tracker, shared_memory
 from pickle import PickleBuffer
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
@@ -277,6 +277,22 @@ def check_shm_free_space(
     )
 
 
+
+def _close_shm(shm: shared_memory.SharedMemory, is_creator: bool) -> None:
+    # 1Cat #1557 B2: robust shm teardown on shutdown so /dev/shm segments and
+    # resource-tracker entries do not leak; credit 1Cat 5166c459f5.
+    with suppress(BufferError, FileNotFoundError, OSError):
+        shm.close()
+    shm_name = getattr(shm, "_name", None)
+    if is_creator and isinstance(shm_name, str) and shm_name:
+        try:
+            shm.unlink()
+        except FileNotFoundError:
+            with suppress(Exception):
+                resource_tracker.unregister(shm_name, "shared_memory")
+        except OSError:
+            pass
+
 class ShmRingBuffer:
     def __init__(
         self,
@@ -355,6 +371,10 @@ class ShmRingBuffer:
             # initialize the metadata section to 0
             with self.shared_memory.buf[self.metadata_offset :] as metadata_buffer:
                 torch.frombuffer(metadata_buffer, dtype=torch.uint8).fill_(0)
+            # 1Cat #1557 B2: creator teardown finalizer (credit 1Cat 5166c459f5)
+            self._shm_finalizer = weakref.finalize(
+                self, _close_shm, self.shared_memory, True
+            )
         else:
             # we are opening an existing buffer
             self.is_creator = False
@@ -378,6 +398,13 @@ class ShmRingBuffer:
                     # in this case, this object is not used,
                     # and we should suppress the error
                     pass
+            # 1Cat #1557 B2: reader teardown finalizer (credit 1Cat 5166c459f5) --
+            # registered outside the patch() above so the finalizer keeps the
+            # shm object alive; register-mock stays for attach.
+            if getattr(self, "shared_memory", None) is not None:
+                self._shm_finalizer = weakref.finalize(
+                    self, _close_shm, self.shared_memory, False
+                )
 
     def handle(self):
         return (
@@ -393,11 +420,16 @@ class ShmRingBuffer:
             self.handle(),
         )
 
+    def close(self) -> None:
+        # 1Cat #1557 B2 (credit 1Cat 5166c459f5).
+        finalizer = getattr(self, "_shm_finalizer", None)
+        if finalizer is not None:
+            finalizer()
+        elif hasattr(self, "shared_memory"):
+            _close_shm(self.shared_memory, getattr(self, "is_creator", False))
+
     def __del__(self):
-        if hasattr(self, "shared_memory"):
-            self.shared_memory.close()
-            if self.is_creator:
-                self.shared_memory.unlink()
+        self.close()
 
     @contextmanager
     def get_data(self, current_idx: int):

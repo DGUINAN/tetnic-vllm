@@ -1,5 +1,7 @@
 # Agent Instructions for vLLM
 
+> **tetnic (this fork):** start at [`TETNIC.md`](TETNIC.md).
+
 ## Design Principles
 
 This is your project and your codebase: you will maintain it for a long time, over which a high volume of changes will be made. When making a change for a particular purpose, consider how maintainability would be affected if hundreds of similar changes were made every week. It is crucial to keep the design clean and complexity to a minimum.

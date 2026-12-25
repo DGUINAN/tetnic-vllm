@@ -774,6 +774,23 @@ class ChatCompletionRequest(OpenAIBaseModel):
             )
             for name, default in self._DEFAULT_SAMPLING_PARAMS.items()
         }
+        # 1Cat #1564 (credit 1Cat 90000203bb): at temperature=0 (greedy) a
+        # penalty the user did not set (self field is None) is neutralized
+        # (presence/frequency -> 0.0, repetition -> 1.0) instead of taking
+        # the server default. Penalties modify logits *before* the argmax,
+        # so a non-neutral server default would shift which token greedy
+        # picks; forcing neutral keeps greedy output deterministic. Gated
+        # behind VLLM_GREEDY_NEUTRAL_PENALTIES (default on; 0 restores the old always-apply-default
+        # behavior). An explicit user value always wins.
+        temperature = sampling_params["temperature"]
+        if temperature is not None and temperature < 1e-5 and envs.VLLM_GREEDY_NEUTRAL_PENALTIES:
+            if self.presence_penalty is None:
+                sampling_params["presence_penalty"] = 0.0
+            if self.frequency_penalty is None:
+                sampling_params["frequency_penalty"] = 0.0
+            if self.repetition_penalty is None:
+                sampling_params["repetition_penalty"] = 1.0
+
         if (skip_special_tokens := self.skip_special_tokens) is None:
             skip_special_tokens = default_sampling_params.get(
                 "skip_special_tokens", True

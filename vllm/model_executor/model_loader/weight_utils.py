@@ -250,9 +250,6 @@ def get_quant_config(
         if (
             model_config.quantization == "modelopt_mixed"
             and "quantized_layers" not in hf_quant_config
-        ) or (
-            # Inkling2's per-tensor precisions are only in hf_quant_config.json.
-            model_config.quantization == "inkling2" and "model" not in hf_quant_config
         ):
             pass  # fall through to file-based loading below
         else:
@@ -1560,6 +1557,46 @@ def multi_thread_pt_weights_iterator(
             state = future.result()
             yield from state.items()
             del state
+
+
+def check_quantized_weights_loaded(model: torch.nn.Module, loaded: set[str]) -> None:
+    """Raise when a checkpoint-serialized FP8 linear layer missed its weight or scale.
+
+    The loader's missing-weights check is off for quantized models, and its
+    exemption for quantized modules covers every parameter, so a checkpoint that
+    keeps a quantized layer in BF16 used to load silently: the BF16 values were
+    cast into the FP8 weight and the scales stayed uninitialized (DFlash2 conv
+    projections after upstream #57934: draft acceptance 0). Scales computed after
+    loading (activation, KV cache) are not checked.
+    VLLM_STRICT_QUANT_LOAD=0 turns this off.
+    """
+    if envs.VLLM_STRICT_QUANT_LOAD != "1":
+        return
+    from vllm.model_executor.layers.linear import LinearBase
+    from vllm.model_executor.layers.quantization.fp8 import Fp8LinearMethod
+
+    missing = []
+    for name, module in model.named_modules():
+        if not isinstance(module, LinearBase) or not isinstance(
+            getattr(module, "quant_method", None), Fp8LinearMethod
+        ):
+            continue
+        prefix = f"{name}." if name else ""
+        missing.extend(
+            prefix + param_name
+            for param_name, _ in module.named_parameters(recurse=False)
+            if param_name in ("weight", "weight_scale", "weight_scale_inv")
+            and prefix + param_name not in loaded
+        )
+    if missing:
+        shown = ", ".join(sorted(missing)[:8])
+        raise ValueError(
+            f"{len(missing)} FP8 weight/scale parameters were not loaded from the "
+            f"checkpoint (first: {shown}). If these layers are unquantized in the "
+            "checkpoint, list them in the quantization config's "
+            "modules_to_not_convert / ignored_layers. VLLM_STRICT_QUANT_LOAD=0 "
+            "skips this check."
+        )
 
 
 def finalize_model_weights(

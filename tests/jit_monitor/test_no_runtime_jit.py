@@ -28,7 +28,7 @@ _INCOMPLETE_WARMUP = pytest.mark.skip(
 )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class JitModel:
     model: str
     draft: str | None = None

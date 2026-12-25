@@ -1,0 +1,8 @@
+// include/strata/prefill/shapes.def - the model shapes the chunk kernels (prefill/src/kernels.cu) are compiled for.
+// tetnic 2026-12-09.  One row = one build of kernels.cu (CMake reads these rows) in namespace strata::prefill::<ns>;
+// kernels_dispatch.cpp forwards strata::prefill::* to the row select_shape() picked.  To tune or add a model: add a
+// row, add its namespace block at the end of kernels.hpp, rebuild.  The fixed parts: hc 4, GDN state 128 with 16 key
+// heads, head dim 256 with 2 KV heads (QSA).
+//               ns     n_embd hc_lr ssm_hv n_head n_ff top_k
+STRATA_PF_SHAPE(sh_fn,  2560,  320,  48,    24,    640, 10)   // Qwen3.8 Flash-Next (the original constants)
+STRATA_PF_SHAPE(sh_q4,  2048,  256,  32,    16,    512, 8)    // Qwen4-35B-A3B

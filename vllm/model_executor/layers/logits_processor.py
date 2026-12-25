@@ -144,6 +144,16 @@ class LogitsProcessor(PluggableLayer):
         embedding_bias: torch.Tensor | None,
     ) -> torch.Tensor:
         """Project hidden states through the lm_head, honoring head_dtype."""
+        if embedding_bias is None and current_platform.is_cuda():
+            from vllm.model_executor.layers.sm70_dflash2_topk import (
+                sm70_fp8_lm_head_logits,
+                target_lm_head_fp8,
+            )
+
+            if target_lm_head_fp8():
+                logits = sm70_fp8_lm_head_logits(lm_head, hidden_states)
+                if logits is not None:
+                    return logits
         if self.head_dtype is None or self.head_dtype == hidden_states.dtype:
             return lm_head.quant_method.apply(
                 lm_head, hidden_states, bias=embedding_bias

@@ -187,6 +187,7 @@ KV_CACHE_DTYPE_RECIPES: dict[str, tuple[CacheDType, CacheDType]] = {
 
 
 MambaDType = Literal["auto", "float32", "float16", "bfloat16"]
+MambaCacheMode = Literal["align", "none"]
 MambaSSMDType = Literal["auto", "float32", "float16", "bfloat16", "int8", "fp8"]
 QUANTIZED_MAMBA_SSM_DTYPES: tuple[str, ...] = ("int8", "fp8")
 """SSM state dtypes stored with an FP32 scale per state row."""
@@ -344,6 +345,18 @@ class CacheConfig:
     backends that declare these dtypes accept them (currently FlashInfer
     ReplaySSM with Triton prefill). Decode writes honor the Mamba
     stochastic-rounding settings; prefill uses nearest rounding."""
+    mamba_cache_mode: MambaCacheMode = "none"
+    """The cache strategy for Mamba layers, derived from `enable_prefix_caching`:
+
+    - "none": prefix caching is disabled.
+    - "align": prefix caching is enabled. Only cache the mamba state of the last
+      token of each scheduler step and when the token is at position
+      i * block_size.
+
+    tetnic (12-08 merge): upstream removed this field in favour of
+    `enable_prefix_caching`; the tetnic core KV path (single_type, kv_core_*,
+    gdn_attn, warmup) still reads it, so it stays derived from prefix caching.
+    """
     enable_mamba_shared_prefix_checkpoint: bool = False
     """Also register a Mamba checkpoint at the shared-prefix junction --
     where a sibling request was observed to resume -- instead of only at the
@@ -364,6 +377,12 @@ class CacheConfig:
     Pipeline parallelism is not supported. Flushes are most efficient when
     mamba_block_size is a multiple of replayssm_buffer_len, but this is not
     required."""
+    gdn_recover_state: bool = False
+    """GDN speculative decode without per-draft state slots: verify writes no
+    recurrent state, and after sampling the accepted tokens are replayed onto
+    the running state. Frees `num_speculative_tokens` state blocks per GDN
+    group per request. Requires spec decode and mamba_cache_mode 'none' or
+    'align'."""
     use_kda_recoverssm: bool = field(default=False, init=False)
     """Whether Kimi-K3 KDA uses RecoverSSM speculative decode."""
 
@@ -450,6 +469,13 @@ class CacheConfig:
     to None, which means no KV offloading is enabled. When set, vLLM will
     enable KV cache offloading to CPU using the kv_offloading_backend."""
 
+    kv_park_size: float = 0.0
+    """Conversation parking budget in GiB (host RAM). Default 0.0 = off.
+    Separate single-owner budget from ``kv_offloading_size``: parked stores
+    never share the prefix-cache CPU pool, and the two caps are never summed.
+    A parked conversation is retained only when the request carries both a
+    ``session_id`` and an ``access_key_id``. Env override is lab-only."""
+
     kv_offloading_backend: KVOffloadingBackend = "native"
     """The backend to use for KV cache offloading. Supported backends include
     'native' (vLLM native CPU offloading), 'lmcache'.
@@ -495,6 +521,8 @@ class CacheConfig:
             "swa_bounded_replay",
             # Runtime memory allocation strategy, not graph structure.
             "enable_extensible_kv_cache",
+            # Host-RAM retention budget for parked conversations; no graph effect.
+            "kv_park_size",
         }
 
         return get_compile_factors(self, ignored_factors)

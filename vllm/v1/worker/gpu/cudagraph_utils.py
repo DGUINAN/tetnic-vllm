@@ -148,6 +148,18 @@ def has_compiled_submodule(model: nn.Module) -> bool:
     )
 
 
+
+def _compiled_max_tokens(vllm_config: VllmConfig) -> int | None:
+    from vllm.config.compilation import CompilationMode
+
+    cc = vllm_config.compilation_config
+    endpoints = list(cc.compile_ranges_endpoints or [])
+    if cc.mode != CompilationMode.VLLM_COMPILE or not endpoints:
+        return None
+    cap = max(endpoints)
+    if cap >= vllm_config.scheduler_config.max_num_batched_tokens:
+        return None
+    return cap
 @contextmanager
 def capture_while_body(pred: torch.Tensor) -> Generator[None]:
     """Captures the enclosed work as the body of a CUDA graph WHILE node.
@@ -245,6 +257,12 @@ class CudaGraphManager:
             and self.cudagraph_mode.has_piecewise_cudagraphs()
         )
         self.breakable_cg_runner: BreakableCUDAGraphWrapper | None = None
+
+        # Largest token count the compiled model covers when compile ranges are
+        # capped below the batch budget (tetnic independent KV slabs cap them
+        # at 32). Wider FULL graphs are captured from the uncompiled model and
+        # wider PIECEWISE graphs are not captured. None = no cap (vLLM main).
+        self.compiled_max_tokens = _compiled_max_tokens(vllm_config)
 
         self._init_candidates()
 
@@ -386,7 +404,16 @@ class CudaGraphManager:
         for num_tokens, num_active_loras in product(
             prefill_sizes, self.lora_capture_cases
         ):
-            if mixed_mode:
+            # recoverSSM now captures all mixed graphs (upstream #67903): the
+            # old num_tokens<=max_decode_tokens carve-out is gone.
+            # tetnic: keep the compiled_max_tokens guard - PIECEWISE graphs
+            # wider than the compiled model coverage are not captured (independent
+            # KV slabs cap compiled ranges at 32).
+            if mixed_mode and not (
+                mixed_mode == CUDAGraphMode.PIECEWISE
+                and self.compiled_max_tokens is not None
+                and num_tokens > self.compiled_max_tokens
+            ):
                 # for PIECEWISE graphs there is no limit on requests when replaying
                 # i.e. no request padding is needed, so we leave it as None.
                 # For breakable PW graphs, break-point kernels read the real batch
@@ -899,6 +926,10 @@ class ModelCudaGraphManager(CudaGraphManager):
                     slot_mapping=slot_mappings,
                     batch_descriptor=batch_descriptor,
                     is_padding=is_padding,
+                    skip_compiled=(
+                        self.compiled_max_tokens is not None
+                        and num_tokens > self.compiled_max_tokens
+                    ),
                 ):
                     if cg_mode == CUDAGraphMode.PIECEWISE:
                         # PIECEWISE graph (compiled PW or breakable, chosen inside

@@ -2,14 +2,48 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Low-level CUDA/HIP batch DMA transfers."""
 
+from __future__ import annotations
+
 import ctypes
+import os
 from typing import Any, NamedTuple
 
 import numpy as np
 import torch
 
 import vllm.envs as envs
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
+
+logger = init_logger(__name__)
+
+_CPP_ASSEMBLE = None
+_CPP_COPY = None
+_CPP_TRIED = False
+
+
+def _cpp_ops():
+    """Load the lab sidecar. Missing .so → ctypes walk (production 1.5.0)."""
+    global _CPP_ASSEMBLE, _CPP_COPY, _CPP_TRIED
+    if _CPP_TRIED:
+        return _CPP_ASSEMBLE, _CPP_COPY
+    _CPP_TRIED = True
+    if os.environ.get("VLLM_KV_OFFLOAD_CPP_COPY", "1") == "0":
+        return None, None
+    try:
+        import vllm._kv_offload_copy_C  # noqa: F401
+
+        _CPP_ASSEMBLE = torch.ops.vllm_kv_copy.assemble_copy_ops
+        _CPP_COPY = torch.ops.vllm_kv_copy.copy_blocks
+    except Exception:
+        _CPP_ASSEMBLE, _CPP_COPY = None, None
+    return _CPP_ASSEMBLE, _CPP_COPY
+
+
+def cpp_copy_available() -> bool:
+    assemble, copy = _cpp_ops()
+    return assemble is not None and copy is not None
+
 
 # CUmemcpySrcAccessOrder values (CUDA driver API). STREAM(1): source read in
 # stream order, safe when the source may still be written. ANY(3): source may
@@ -191,6 +225,9 @@ class BatchMemcpyParams(NamedTuple):
     # cuMemcpyBatchAsync() with fail_idx for backward compatibility
     fail_idx: ctypes.c_size_t
     stream_handle: int  # raw cudaStream_t / CUstream
+    # Page counts for the C++ assembler. Empty → ctypes fallback (unit tests).
+    src_nblocks: np.ndarray = np.array([], dtype=np.int64)
+    dst_nblocks: np.ndarray = np.array([], dtype=np.int64)
 
 
 def build_params(
@@ -208,13 +245,17 @@ def build_params(
     src_tensors = list(src_caches.values())
     dst_tensors = list(dst_caches.values())
 
-    src_bases, dst_bases, bpb = [], [], []
+    src_bases, dst_bases, bpb, src_nblocks, dst_nblocks = [], [], [], [], []
     for s, d in zip(src_tensors, dst_tensors):
         s_bpb = s.stride(0) * s.element_size()
         assert s_bpb == d.stride(0) * d.element_size()
+        if s_bpb <= 0:
+            raise ValueError(f"page length in bytes must be > 0, got {s_bpb}")
         src_bases.append(s.data_ptr())
         dst_bases.append(d.data_ptr())
         bpb.append(s_bpb)
+        src_nblocks.append(int(s.size(0)))
+        dst_nblocks.append(int(d.size(0)))
 
     attrs = _CUmemcpyAttributes(
         srcAccessOrder=src_access_order, flags=_batch_copy_flags
@@ -230,6 +271,63 @@ def build_params(
         num_attrs=num_attrs,
         fail_idx=ctypes.c_size_t(0),
         stream_handle=stream.cuda_stream,
+        src_nblocks=np.array(src_nblocks, dtype=np.int64),
+        dst_nblocks=np.array(dst_nblocks, dtype=np.int64),
+    )
+
+
+def assemble_copy_ops_python(
+    src_bases: np.ndarray,
+    dst_bases: np.ndarray,
+    bpb: np.ndarray,
+    src_nblocks: np.ndarray,
+    dst_nblocks: np.ndarray,
+    src_ids: list[int],
+    dst_ids: list[int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Oracle: ptr = base + id * page_bytes. Layer-major, like numpy ravel."""
+    n = len(src_ids)
+    if n != len(dst_ids):
+        raise ValueError(
+            f"src_ids and dst_ids length mismatch: {n} vs {len(dst_ids)}"
+        )
+    n_layers = int(len(src_bases))
+    if n == 0 or n_layers == 0:
+        z = np.zeros(0, dtype=np.int64)
+        return z, z.copy(), z.copy()
+    src_ptrs = np.empty(n_layers * n, dtype=np.int64)
+    dst_ptrs = np.empty(n_layers * n, dtype=np.int64)
+    sizes = np.empty(n_layers * n, dtype=np.int64)
+    for l in range(n_layers):
+        page = int(bpb[l])
+        if page <= 0:
+            raise ValueError(f"layer {l} page length in bytes must be > 0")
+        nsrc = int(src_nblocks[l])
+        ndst = int(dst_nblocks[l])
+        for i, (sid, did) in enumerate(zip(src_ids, dst_ids)):
+            sid_i = int(sid)
+            did_i = int(did)
+            if sid_i < 0 or sid_i >= nsrc:
+                raise IndexError(
+                    f"src page id out of range: layer={l} id={sid_i} nblocks={nsrc}"
+                )
+            if did_i < 0 or did_i >= ndst:
+                raise IndexError(
+                    f"dst page id out of range: layer={l} id={did_i} nblocks={ndst}"
+                )
+            idx = l * n + i
+            src_ptrs[idx] = int(src_bases[l]) + sid_i * page
+            dst_ptrs[idx] = int(dst_bases[l]) + did_i * page
+            sizes[idx] = page
+    return src_ptrs, dst_ptrs, sizes
+
+
+def _params_have_nblocks(params: BatchMemcpyParams) -> bool:
+    return (
+        params.src_nblocks is not None
+        and params.dst_nblocks is not None
+        and len(params.src_nblocks) == params.num_layers
+        and len(params.dst_nblocks) == params.num_layers
     )
 
 
@@ -238,9 +336,65 @@ def copy_blocks(
     dst_block_ids: list[int],
     params: BatchMemcpyParams,
 ) -> None:
-    """Copy blocks via cuMemcpyBatchAsync / hipMemcpyBatchAsync."""
+    """Copy blocks. C++ sidecar assembles pointers and DMAs when present."""
     n = len(src_block_ids)
     if n == 0:
+        return
+    if n != len(dst_block_ids):
+        raise ValueError(
+            f"src_ids and dst_ids length mismatch: {n} vs {len(dst_block_ids)}"
+        )
+
+    assemble, copy = _cpp_ops()
+    if copy is not None and _params_have_nblocks(params):
+        i64 = torch.int64
+        src_bases = torch.tensor(params.src_bases.astype(np.int64), dtype=i64)
+        dst_bases = torch.tensor(params.dst_bases.astype(np.int64), dtype=i64)
+        bpb = torch.tensor(params.bpb.astype(np.int64), dtype=i64)
+        src_nb = torch.as_tensor(params.src_nblocks, dtype=i64)
+        dst_nb = torch.as_tensor(params.dst_nblocks, dtype=i64)
+        src_ids = torch.tensor(src_block_ids, dtype=i64)
+        dst_ids = torch.tensor(dst_block_ids, dtype=i64)
+        is_any = params.attrs.srcAccessOrder == CU_MEMCPY_SRC_ACCESS_ORDER_ANY
+        try:
+            copy(
+                src_bases,
+                dst_bases,
+                bpb,
+                src_nb,
+                dst_nb,
+                src_ids,
+                dst_ids,
+                bool(is_any),
+            )
+        except RuntimeError as e:
+            msg = str(e)
+            if "out of range" in msg:
+                raise IndexError(msg) from e
+            raise
+        if os.environ.get("VLLM_KV_OFFLOAD_COPY_CHECK", "0") == "1" and assemble is not None:
+            py_s, py_d, py_z = assemble_copy_ops_python(
+                params.src_bases.astype(np.int64),
+                params.dst_bases.astype(np.int64),
+                params.bpb.astype(np.int64),
+                params.src_nblocks,
+                params.dst_nblocks,
+                src_block_ids,
+                dst_block_ids,
+            )
+            cpp_s, cpp_d, cpp_z = assemble(
+                src_bases, dst_bases, bpb, src_nb, dst_nb, src_ids, dst_ids
+            )
+            if (
+                py_s.tolist() != cpp_s.tolist()
+                or py_d.tolist() != cpp_d.tolist()
+                or py_z.tolist() != cpp_z.tolist()
+            ):
+                raise RuntimeError(
+                    "C++ copy assemble diverged from Python oracle: "
+                    f"cpp src={cpp_s.tolist()} dst={cpp_d.tolist()} "
+                    f"py src={py_s.tolist()} dst={py_d.tolist()}"
+                )
         return
 
     assert _batch_memcpy is not None, "build_params() must run before copy_blocks()"

@@ -1,0 +1,87 @@
+--- tetnic-prod-1gpu-plugin-tmblas/vllm_gguf_plugin/quantization/sm70_tm.py	2026-11-10 16:05:49.179954691 +0800
++++ tetnic-prod-1gpu-plugin-tmblas2/vllm_gguf_plugin/quantization/sm70_tm.py	2026-11-10 20:15:54.623282938 +0800
+@@ -332,10 +332,37 @@
+ 
+ 
+ _BLAS_MIN_M = int(os.environ.get("VLLM_GGUF_TM_BLAS_MIN_M", "0"))
++_BLAS_LUT4 = os.environ.get("VLLM_GGUF_TM_BLAS_LUT4", "0") == "1"
+ _BLAS_WS_BYTES = int(os.environ.get("VLLM_GGUF_TM_BLAS_WS_MIB", "64")) << 20
+ _blas_buffer: dict[torch.device, torch.Tensor] = {}
+ 
+ 
++_lut4_ext = None
++
++
++def _lut4():
++    """The LUT4 dense decoder, built on first use into the plugin (like the tree's SM70 decode kernel)."""
++    global _lut4_ext
++    if _lut4_ext is None:
++        from pathlib import Path
++
++        from torch.utils.cpp_extension import load
++
++        here = Path(__file__).resolve().parent
++        build = here / "build_lut4"
++        build.mkdir(exist_ok=True)
++        _lut4_ext = load(
++            name="tetnic_gguf_lut4",
++            sources=[str(here / "sm70_lut4_dequant.cu")],
++            build_directory=str(build),
++            extra_cuda_cflags=["-O3", "-gencode=arch=compute_70,code=sm_70", "-std=c++17",
++                               "-ccbin", os.path.expanduser("~/install/gcc14-bin/g++")],
++            extra_cflags=["-O3"],
++            verbose=False,
++        )
++    return _lut4_ext
++
++
+ def _blas_scratch(device: torch.device) -> torch.Tensor | None:
+     """One small FP16 workspace per device, allocated outside graph capture."""
+     buf = _blas_buffer.get(device)
+@@ -358,7 +385,7 @@
+     stay contiguous. Whole-layer outputs are written in place."""
+     k = x2.shape[1]
+     n_block = max(1, (buf.numel() // k) // 32) * 32
+-    if col == 0 and s.n == out.shape[1] and s.n <= n_block:
++    if s.kind == 0 and col == 0 and s.n == out.shape[1] and s.n <= n_block:
+         torch.ops._C.gguf_affine_blas_sm70_out(
+             out, x2, s.weight, s.stats, s.bits, buf[: k * s.n].view(k, s.n), s.group
+         )
+@@ -372,15 +399,19 @@
+         n_sub = r1 - r0
+         if n_sub != block.shape[1]:
+             block = torch.empty((x2.shape[0], n_sub), dtype=x2.dtype, device=x2.device)
+-        torch.ops._C.gguf_affine_blas_sm70_out(
+-            block,
+-            x2,
+-            flat[r0 * words_per_row : r1 * words_per_row].view(k, n_sub * low_bits // 32),
+-            s.stats[:, r0:r1].contiguous(),
+-            s.bits,
+-            buf[: k * n_sub].view(k, n_sub),
+-            s.group,
+-        )
++        weight = flat[r0 * words_per_row : r1 * words_per_row].view(k, n_sub * low_bits // 32)
++        stats = s.stats[:, r0:r1].contiguous()
++        scratch = buf[: k * n_sub].view(k, n_sub)
++        if s.kind == 0:
++            torch.ops._C.gguf_affine_blas_sm70_out(block, x2, weight, stats, s.bits, scratch, s.group)
++        else:
++            _lut4().lut4_dequantize(scratch, weight, stats, s.group)
++            precise = torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
++            torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
++            try:
++                torch.matmul(x2, scratch, out=block)
++            finally:
++                torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = precise
+         out[:, col + r0 : col + r1] = block
+ 
+ 
+@@ -388,7 +419,7 @@
+     """Prefill-sized GEMM: decode the packed weight into an FP16 workspace and
+     run a dense tensor-core GEMM (knob VLLM_GGUF_TM_BLAS_MIN_M, 0 = off). At
+     250 W dense reaches about 80 TF where the packed kernel averages about 50."""
+-    if any(s.kind != 0 for s in shards):
++    if not _BLAS_LUT4 and any(s.kind != 0 for s in shards):
+         return None
+     buf = _blas_scratch(x2.device)
+     if buf is None or buf.numel() < x2.shape[1] * 32:

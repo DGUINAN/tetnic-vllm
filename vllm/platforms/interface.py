@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from torch.distributed import PrefixStore, ProcessGroup
 
     from vllm.config import ParallelConfig, VllmConfig
+    from vllm.config.cache import CacheConfig
     from vllm.config.compilation import CUDAGraphCaptureDefaults
     from vllm.config.kernel import IrOpPriorityConfig
     from vllm.inputs import EngineInput
@@ -68,6 +69,16 @@ def get_assigned_physical_gpu_ids() -> list[int] | None:
 def in_wsl() -> bool:
     # Reference: https://github.com/microsoft/WSL/issues/4071
     return "microsoft" in " ".join(platform.uname()).lower()
+
+
+
+def _all_sliding_window(model_config) -> bool:
+    """Every attention layer of the model is sliding-window (bounded KV)."""
+    hf = getattr(model_config, "hf_text_config", None)
+    if hf is None or not getattr(hf, "sliding_window", None):
+        return False
+    layer_types = set(getattr(hf, "layer_types", None) or ())
+    return not layer_types or layer_types == {"sliding_attention"}
 
 
 class PlatformEnum(enum.Enum):
@@ -134,6 +145,28 @@ class DeviceCapability(NamedTuple):
         """
         assert 0 <= self.minor < 10
         return self.major * 10 + self.minor
+
+
+def round_prefix_cache_retention(cache_config: "CacheConfig", block_size: int) -> None:
+    """Round prefix_cache_retention_interval up to a multiple of block_size.
+
+    Runs wherever the block size is finalised: in the worker processes under a
+    multiproc executor (TP>1), and again in EngineCore once it adopts the
+    workers' block size, so both sides validate the same value.
+    """
+    from vllm.utils.math_utils import cdiv
+
+    retention = cache_config.prefix_cache_retention_interval
+    if retention and retention % block_size:
+        rounded = cdiv(retention, block_size) * block_size
+        logger.info(
+            "Rounding prefix_cache_retention_interval %d up to %d "
+            "(a multiple of the %d-token block).",
+            retention,
+            rounded,
+            block_size,
+        )
+        cache_config.prefix_cache_retention_interval = rounded
 
 
 class Platform:
@@ -1123,11 +1156,18 @@ class Platform:
                 # target's (e.g. an EAGLE head with more KV heads) sets the common
                 # page; size the block for it too (lcm, as for the skip layers
                 # above), or every Mamba page is later padded up to the drafter's.
+                # tetnic: not for an all-sliding-window drafter (DFlash2). Its
+                # layers fit their pages inside the hybrid page on their own
+                # (Attention.get_kv_cache_config, shared_page); the lcm of two
+                # near-equal pages (INT4 per-token-head: same KV bytes, more
+                # head scales) made Marvin's block 34x the page and 262k need
+                # 8.49 GiB of a 5.13 GiB budget.
                 spec_config = vllm_config.speculative_config
                 if (
                     spec_config is not None
                     and (draft_config := spec_config.draft_model_config) is not None
                     and not draft_config.use_mla
+                    and not _all_sliding_window(draft_config)
                 ):
                     draft_parallel_config = (
                         spec_config.draft_parallel_config or parallel_config
@@ -1233,6 +1273,11 @@ class Platform:
                 "to ensure that attention page size is >= mamba page size.",
                 attn_block_size,
             )
+
+        # tetnic: the block size follows the KV dtype (int4 KV doubles it), so a
+        # retention interval sized for one dtype's page is rounded up to whole
+        # pages instead of failing validation on the other.
+        round_prefix_cache_retention(cache_config, cache_config.block_size)
 
         if cache_config.enable_prefix_caching:
             cache_config.mamba_block_size = cache_config.block_size

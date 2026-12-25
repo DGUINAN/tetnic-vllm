@@ -2,6 +2,16 @@
 
 #include <cstdint>
 #include <stdio.h>
+#include <cstdint>
+
+#if defined(__HIPCC__)
+  // The __host__/__device__ qualifiers used below come from the HIP runtime
+  // headers. nvcc provides them implicitly for the CUDA path, which is why this
+  // file compiled before without them; clang in HIP mode does not, so the HIP
+  // branch has to include them itself. <cstdint> is likewise needed for the
+  // int64_t signatures further down.
+  #include <hip/hip_runtime.h>
+#endif
 
 #define CUDA_CHECK(cmd)                                             \
   do {                                                              \

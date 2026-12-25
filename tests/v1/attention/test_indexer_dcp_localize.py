@@ -740,9 +740,10 @@ def test_sparse_prefill_dcp_metadata_host_extents_without_sync(
             assert int(chunk.local_cu_seq_lens[-1]) == chunk.local_total_seq_lens
 
 
+
+
 @pytest.mark.skipif(
-    not current_platform.is_cuda() or not has_cutedsl(),
-    reason="This test requires CUDA and CuteDSL",
+    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
 )
 @pytest.mark.parametrize("epoch", [1, 2])
 # 14 id bits fit the spare score bits; 20 leave 4 for the token-id passes.

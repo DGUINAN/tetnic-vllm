@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import torch
 
 import vllm.envs as envs
+from vllm.logger import init_logger
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.kernels.linear import (
@@ -45,12 +46,18 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
+from vllm.model_executor.layers.quantization.sm70_fp8_tm import (
+    apply as sm70_fp8_tm_apply,
+    enabled as sm70_fp8_tm_enabled,
+    prepare as sm70_fp8_tm_prepare,
+)
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     create_fp8_input_scale,
     create_fp8_scale_parameter,
     create_fp8_weight_parameter,
     dequantize_fp8_moe_weights,
     process_fp8_input_tensor_strategy_moe,
+    process_fp8_weight_block_strategy,
     process_fp8_weight_tensor_strategy,
     process_fp8_weight_tensor_strategy_moe,
     validate_fp8_block_shape,
@@ -87,6 +94,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.models.utils import WeightsMapper
 
 ACTIVATION_SCHEMES = ["static", "dynamic"]
+logger = init_logger(__name__)
 
 
 class Fp8Config(QuantizationConfig):
@@ -147,6 +155,13 @@ class Fp8Config(QuantizationConfig):
 
     @classmethod
     def get_min_capability(cls) -> int:
+        from vllm.platforms import current_platform
+
+        # Stock main wants 75 (Turing tensor cores). 1Cat runs FP8
+        # checkpoints on V100/SM70 (Marlin / dequant). This fork keeps
+        # that path. Ampere+ still passes (capability >= 70).
+        if current_platform.is_cuda() and current_platform.has_device_capability(70):
+            return 70
         return 75
 
     @classmethod
@@ -280,6 +295,11 @@ class Fp8LinearMethod(LinearMethodBase):
         self.weight_block_size = self.quant_config.weight_block_size
         self.block_quant = self.weight_block_size is not None
         self.act_q_static = self.quant_config.activation_scheme == "static"
+        self.use_sm70_fp8_turbomind = bool(
+            sm70_fp8_tm_enabled()
+            and self.block_quant
+            and self.weight_block_size == [128, 128]
+        )
 
         if self.block_quant:
             assert not self.act_q_static
@@ -385,6 +405,8 @@ class Fp8LinearMethod(LinearMethodBase):
             expose_input_quant_key(layer, self.fp8_linear)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if getattr(layer, "sm70_fp8_turbomind", False):
+            return
         if is_weights_pre_processed():
             # Weights are already in runtime format; the only state tensor
             # export cannot carry is the `input_scale = None` stamp that dynamic
@@ -405,6 +427,34 @@ class Fp8LinearMethod(LinearMethodBase):
         # TODO(rob): refactor block quant into separate class.
         if self.block_quant:
             assert not self.act_q_static
+            if self.use_sm70_fp8_turbomind:
+                weight, weight_scale_inv = process_fp8_weight_block_strategy(
+                    layer.weight, layer.weight_scale_inv
+                )
+                if weight_scale_inv.dtype != torch.float32:
+                    weight_scale_inv = weight_scale_inv.to(torch.float32)
+                try:
+                    tm_weight, tm_scales, meta = sm70_fp8_tm_prepare(
+                        weight,
+                        weight_scale_inv,
+                        self.weight_block_size[0],
+                        False,
+                    )
+                except RuntimeError as exc:
+                    logger.warning_once(
+                        "SM70 TurboMind FP8 prepare failed (%s); "
+                        "keeping generic FP8 linear.",
+                        exc,
+                    )
+                else:
+                    replace_parameter(layer, "weight", tm_weight)
+                    replace_parameter(layer, "weight_scale_inv", tm_scales)
+                    layer.input_scale = None
+                    layer.sm70_fp8_turbomind = True
+                    layer.sm70_fp8_k_ld = int(meta[0].item())
+                    layer.sm70_fp8_q_ld = int(meta[1].item())
+                    logger.info_once("SM70 FP8 TurboMind W8A16 dense path enabled.")
+                    return
 
         # If checkpoint not serialized fp8, quantize the weights.
         else:
@@ -446,6 +496,8 @@ class Fp8LinearMethod(LinearMethodBase):
     ) -> torch.Tensor:
         # if batch invariant mode is enabled, prefer direct FP8 path
         # we will use BF16 dequant when direct FP8 is not supported.
+        if getattr(layer, "sm70_fp8_turbomind", False):
+            return sm70_fp8_tm_apply(layer, x, bias)
         if envs.VLLM_BATCH_INVARIANT:
             if self.block_quant:
                 assert self.weight_block_size is not None

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
+import sys
 import weakref
 from collections.abc import Callable, Iterable, Sequence
 from operator import attrgetter
@@ -16,6 +18,10 @@ from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.gc_utils import gc_untrack
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
+from vllm.v1.core.block_pool_ids import BlockIdPool, cpp_block_pool_available
+from vllm.v1.core.kv_core_shadow import maybe_shadow
+from vllm.v1.core.prefix_cache_map import MISS, PrefixHashMap
+from vllm.v1.core.soft_pin import SoftPinFreeQueue, soft_pin_steps
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
@@ -36,6 +42,57 @@ from vllm.v1.request import Request
 logger = init_logger(__name__)
 _GET_BLOCK_ID = attrgetter("block_id")
 
+_KV_CORE_C_IMPORTABLE: bool | None = None
+
+
+def _kv_core_c_importable() -> bool:
+    """Whether the C++ extension can be imported. Safely cached:
+    importability of an installed build does not change mid-process."""
+    global _KV_CORE_C_IMPORTABLE
+    if _KV_CORE_C_IMPORTABLE is None:
+        try:
+            import vllm._kv_core_C  # noqa: F401
+
+            _KV_CORE_C_IMPORTABLE = True
+        except Exception:
+            _KV_CORE_C_IMPORTABLE = False
+    return _KV_CORE_C_IMPORTABLE
+
+
+def _kv_core_c_present() -> bool:
+    """True while the tetnic C++ KV core is IN USE.
+
+    The core (``vllm._kv_core_C``) is the ordering authority for KV
+    blocks: its pools hand drain order out, unsorted, and its mamba
+    state release has no decode-resume clause. The python ``BlockPool``
+    has to match it, so python-side reordering of a handout and
+    mamba decode-resume retention are skipped while the core is in use
+    — importable AND ``VLLM_KV_CORE=1`` (the same knob as
+    ``kv_core_pool.kv_core_enabled``; read on EVERY call, not cached
+    — the parity gate must track the knob live, e.g. when a test flips
+    ``VLLM_KV_CORE`` inside one process). With the knob off, python is
+    the authority again, order and all (the .so being importable is not
+    enough: an installed-but-inactive core must not desync the python
+    oracle; see ``tests_lab/test_kv_core_tables.py``).
+    """
+    return (
+        os.environ.get("VLLM_KV_CORE", "0") == "1"
+        and _kv_core_c_importable()
+    )
+
+# TETNIC_EVICT_DEBUG=1 logs every eviction of a cached block past 16k prompt
+# tokens, with the free count and the call chain (prefix-hit loss hunts).
+_EVICT_DEBUG = bool(os.environ.get("TETNIC_EVICT_DEBUG"))
+
+
+def block_owner(block: KVCacheBlock) -> "BlockPool | None":
+    """The pool a block belongs to. Upstream keeps a weak reference (#62702
+    era); tetnic's C++-backed pool keeps a strong one. Both resolve here."""
+    pool = block.pool
+    if isinstance(pool, weakref.ref):
+        return pool()
+    return pool
+
 
 class BlockHashToBlockMap:
     """Cache of blocks that are used for prefix caching, from block hash to
@@ -55,7 +112,11 @@ class BlockHashToBlockMap:
     dict of only bytes and ints, so cached blocks add nothing to each collection.
     """
 
-    def __init__(self, blocks: list[KVCacheBlock]):
+    def __init__(
+        self,
+        blocks: Sequence[KVCacheBlock],
+        null_id: int = -1,
+    ):
         self._blocks = blocks
         # Block id of one block per key.
         # Also untracked explicitly: Python 3.14+ no longer untracks dicts of
@@ -64,27 +125,30 @@ class BlockHashToBlockMap:
         # All block ids, in insertion order, of keys cached by several blocks.
         # Kept apart so that `_cache` holds no containers.
         self._dup_ids: dict[BlockHashWithGroupId, dict[int, None]] = {}
+        # tetnic: packed (hash, group) -> block id map that lookups read (the
+        # C++ KV core's mirror); _cache/_dup_ids above stay in step with it.
+        self._null_id = null_id
+        self._ids = PrefixHashMap(null_id)
 
     def get_one_block(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
         """Gets any block with the given block hash key."""
-        block_id = self._cache.get(key)
-        return None if block_id is None else self._blocks[block_id]
+        bid = self._ids.get(get_block_hash(key), get_group_id(key))
+        return None if bid == MISS else self._blocks[bid]
 
     def contain(self, key: BlockHashWithGroupId, block_id: int) -> bool:
         """Checks whether the key maps to the given block ID."""
-        dup_ids = self._dup_ids.get(key)
-        if dup_ids is not None:
-            return block_id in dup_ids
-        return self._cache.get(key) == block_id
+        return self._ids.contain(get_block_hash(key), get_group_id(key), block_id)
 
     def insert(self, key: BlockHashWithGroupId, block: KVCacheBlock) -> None:
         """Inserts the KVCacheBlock to the cache"""
+        self._ids.insert(get_block_hash(key), get_group_id(key), block.block_id)
         block_id = self._cache.setdefault(key, block.block_id)
         if block_id != block.block_id:
             self._dup_ids.setdefault(key, {block_id: None})[block.block_id] = None
 
     def pop(self, key: BlockHashWithGroupId, block_id: int) -> KVCacheBlock | None:
         """Pops block_id from the blocks cached under key, if it is there."""
+        self._ids.pop(get_block_hash(key), get_group_id(key), block_id)
         dup_ids = self._dup_ids.get(key)
         if dup_ids is None:
             if self._cache.get(key) != block_id:
@@ -99,11 +163,60 @@ class BlockHashToBlockMap:
         return self._blocks[block_id]
 
     def __len__(self) -> int:
-        return len(self._cache)
+        return self._ids.size()
+
+    def longest_fa(
+        self,
+        hashes: Sequence[bytes],
+        groups: Sequence[int],
+        page: int,
+        alignment: int,
+        max_tokens: int,
+        eagle_drop: bool = False,
+    ) -> tuple[list[list[int]], int]:
+        return self._ids.longest_fa(
+            hashes, groups, page, alignment, max_tokens, eagle_drop
+        )
+
+    def longest_mamba(
+        self,
+        hashes: Sequence[bytes],
+        groups: Sequence[int],
+        page: int,
+        alignment: int,
+        max_tokens: int,
+        hash_stride: int | None = None,
+    ) -> tuple[list[list[int]], int]:
+        return self._ids.longest_mamba(
+            hashes, groups, page, alignment, max_tokens, hash_stride
+        )
+
+    def longest_swa(
+        self,
+        hashes: Sequence[bytes],
+        groups: Sequence[int],
+        page: int,
+        alignment: int,
+        max_tokens: int,
+        window_size: int,
+        eagle_drop: bool = False,
+    ) -> tuple[list[list[int]], int]:
+        return self._ids.longest_swa(
+            hashes,
+            groups,
+            page,
+            alignment,
+            max_tokens,
+            window_size,
+            eagle_drop,
+        )
 
     def clear(self) -> None:
+        """Drop every hash. Lookups read the packed ``_ids`` map, so clearing
+        only ``_cache`` would leave stale hits."""
         self._cache.clear()
         self._dup_ids.clear()
+        self._ids = PrefixHashMap(self._null_id)
 
 
 class BlockPool:
@@ -151,13 +264,22 @@ class BlockPool:
         ]
         # Free block queue that constructs and manipulates a doubly linked
         # list of free blocks (including eviction candidates when caching is
-        # enabled).
-        self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
-
-        # Cache for block lookup
-        self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap(
-            self.blocks
+        # enabled). Integer sidecar (when present) is the walk that makes
+        # "never hand out / reinsert null id 0" unskippable.
+        # Soft pin (S4b, soft_pin.py): a pinned tail segment. The packed id
+        # mirror has no such segment, so it is off then.
+        self.soft_pin = soft_pin_steps() > 0
+        self.free_block_queue = (
+            SoftPinFreeQueue(self.blocks)
+            if self.soft_pin
+            else FreeKVCacheBlockQueue(self.blocks)
         )
+        self._id_pool = (
+            BlockIdPool(num_gpu_blocks)
+            if cpp_block_pool_available() and not self.soft_pin
+            else None
+        )
+
         self.cached_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
         # Physical blocks whose cached KV/state contents are populated by the
         # current step (via CoW or forward()) and therefore not yet materialized
@@ -167,8 +289,22 @@ class BlockPool:
         # To represent a placeholder block with block_id=0.
         # The ref_cnt of null_block is not maintained, needs special care to
         # avoid freeing it.
+        if self._id_pool is not None:
+            nid = self._id_pool.take_null()
+        else:
+            nid = None
         self.null_block = self.free_block_queue.popleft()
+        if nid is not None and self.null_block.block_id != nid:
+            raise RuntimeError(
+                f"null block desync: python={self.null_block.block_id} cpp={nid}"
+            )
         self.null_block.is_null = True
+        # Prefix map after the null is sealed so id 0 cannot be a hit.
+        self.cached_block_hash_to_block = BlockHashToBlockMap(
+            self.blocks, null_id=self.null_block.block_id
+        )
+        # VLLM_KV_CORE_CHECK=1: C++ KV core replays every change (S1a).
+        self._shadow = maybe_shadow(self)
 
         self.enable_kv_cache_events = enable_kv_cache_events
         self.kv_event_queue: list[KVCacheEvent] = []
@@ -177,6 +313,31 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+
+    def _pop_free_n(self, n: int) -> list[KVCacheBlock]:
+        ids = self._id_pool.popleft_n(n) if self._id_pool is not None else None
+        ret = self.free_block_queue.popleft_n(n)
+        if ids is not None and [b.block_id for b in ret] != ids:
+            raise RuntimeError(
+                f"BlockPool free-list desync pop: py={[b.block_id for b in ret]} "
+                f"cpp={ids}"
+            )
+        return ret
+
+    def _append_free(self, blocks: list[KVCacheBlock]) -> None:
+        if self._id_pool is not None:
+            self._id_pool.append_n([b.block_id for b in blocks])
+        self.free_block_queue.append_n(blocks)
+
+    def _prepend_free(self, blocks: list[KVCacheBlock]) -> None:
+        if self._id_pool is not None:
+            self._id_pool.prepend_n([b.block_id for b in blocks])
+        self.free_block_queue.prepend_n(blocks)
+
+    def _remove_free(self, block: KVCacheBlock) -> None:
+        if self._id_pool is not None:
+            self._id_pool.remove(block.block_id)
+        self.free_block_queue.remove(block)
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -641,6 +802,8 @@ class BlockPool:
             ):
                 removed_hashes.append(block_hash)
         block.reset_hash()
+        if self._shadow is not None:
+            self._shadow.remove_keys(block.block_id, block_hashes)
         return removed_hashes
 
     def _emit_block_removed_events(
@@ -679,6 +842,8 @@ class BlockPool:
                 block_hash_with_group_id
             )
         self.cached_block_hash_to_block.insert(block_hash_with_group_id, block)
+        if self._shadow is not None:
+            self._shadow.insert_key(block_hash_with_group_id, block, num_tokens)
 
     def move_block_hashes(
         self,
@@ -716,10 +881,13 @@ class BlockPool:
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
-        ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        ret: list[KVCacheBlock] = self._pop_free_n(num_blocks)
 
         if self._reuse_watchers:
             self._notify_reuse(ret)
+
+        if self._id_pool is not None and ret:
+            self._id_pool.pin([b.block_id for b in ret])
 
         # In order to only iterate the list once, we duplicated code a bit
         if self.enable_caching:
@@ -742,9 +910,15 @@ class BlockPool:
                 block.ref_cnt = 1
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
+        if self._shadow is not None:
+            self._shadow.get_new_blocks([b.block_id for b in ret])
+
         # Return blocks in ascending block_id order so P/D KV transfers
-        # coalesce contiguous (+1, +1) ranges without changing evicted victims.
-        if len(ret) > 1:
+        # coalesce contiguous (+1, +1) ranges without changing evicted
+        # victims (#74129). Skipped while the tetnic C++ KV core is
+        # installed: the core hands drain order out unsorted and the
+        # python path has to stay in lockstep with it.
+        if len(ret) > 1 and not _kv_core_c_present():
             ret.sort(key=_GET_BLOCK_ID)
         return ret
 
@@ -766,14 +940,29 @@ class BlockPool:
         `on_reuse` fires when `get_new_blocks` hands a block out (or the
         cache is reset), so the caller can stop reading it.
         """
+        block_list = list(blocks)
+        if self._id_pool is not None and block_list:
+            zeros = set(self._id_pool.release([b.block_id for b in block_list]))
+        else:
+            zeros = None
         released: list[KVCacheBlock] = []
-        for block in blocks:
+        for block in block_list:
             assert block.ref_cnt > 0 and not block.is_null
             block.ref_cnt -= 1
             self._reuse_watchers[block.block_id] = on_reuse
             if block.ref_cnt == 0:
+                if self.soft_pin:
+                    self.free_block_queue.clear_pin(block)  # type: ignore[attr-defined]
                 released.append(block)
-        self.free_block_queue.append_n(released)
+        if zeros is not None and zeros != {b.block_id for b in released}:
+            raise RuntimeError(
+                f"unpin release desync cpp={zeros} py={[b.block_id for b in released]}"
+            )
+        self._append_free(released)
+        if self._shadow is not None and block_list:
+            self._shadow.unpin_blocks(
+                [b.block_id for b in block_list], [b.block_id for b in released]
+            )
 
     def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
         """Deprioritize free blocks belonging to this pool so they are evicted
@@ -805,6 +994,13 @@ class BlockPool:
         if self.metrics_collector:
             self.metrics_collector.on_block_evicted(block)
 
+        if (
+            _EVICT_DEBUG
+            and block.block_hash is not None
+            and (block.block_hash_num_tokens or 0) > 16000
+        ):
+            self._log_long_eviction(block)
+
         evicted_hashes = self._remove_cached_block_hashes(block)
         if not evicted_hashes:
             # The block doesn't have hash, eviction is not needed
@@ -812,6 +1008,22 @@ class BlockPool:
 
         self._emit_block_removed_events(evicted_hashes)
         return True
+
+    def _log_long_eviction(self, block: KVCacheBlock) -> None:
+        # Frame 2 is whoever asked _maybe_evict_cached_block to evict.
+        chain = []
+        f = sys._getframe(2)
+        while f is not None and len(chain) < 3:
+            chain.append(f.f_code.co_name)
+            f = f.f_back
+        logger.warning(
+            "TETNIC_EVICT group=%d tokens=%s block=%d free=%d caller=%s",
+            get_group_id(block.block_hash),
+            block.block_hash_num_tokens,
+            block.block_id,
+            self.get_num_free_blocks(),
+            "<".join(chain),
+        )
 
     def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
         """Touch a block increases its reference count by 1, and may remove
@@ -822,57 +1034,149 @@ class BlockPool:
             blocks: A list of blocks to touch.
 
         """
+        pin_ids = [b.block_id for b in blocks if not b.is_null]
+        if self._id_pool is not None and pin_ids:
+            self._id_pool.pin(pin_ids)
         for block in blocks:
             if block.is_null:
                 continue
             # ref_cnt=0 means this block is in the free list (i.e. eviction
-            # candidate), so remove it.
+            # candidate), so remove it. C++ pin already unlinked the id list.
             if block.ref_cnt == 0:
                 self.free_block_queue.remove(block)
             block.ref_cnt += 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
+        if self._shadow is not None and pin_ids:
+            self._shadow.touch(pin_ids)
+
+    def retain(self, blocks: Sequence[KVCacheBlock]) -> None:
+        """Take one more reference on blocks that are already held.
+
+        A pending copy keeps its endpoints alive this way. Mirrors the packed
+        id pool: bumping ``ref_cnt`` directly let the C++ refcount reach 0
+        while Python still held the block (release desync, or reuse under an
+        in-flight copy).
+        """
+        held = [b for b in blocks if not b.is_null]
+        assert all(b.ref_cnt > 0 for b in held), "retain needs a held block"
+        if self._id_pool is not None and held:
+            self._id_pool.pin([b.block_id for b in held])
+        for block in held:
+            block.ref_cnt += 1
+        if self._shadow is not None and held:
+            self._shadow.retain([b.block_id for b in held])
 
     def is_block_writable(self, block: KVCacheBlock) -> bool:
         """Return whether a block can be mutated by its sole owner."""
         return not block.is_null and block.ref_cnt == 1 and block.block_hash is None
 
-    def free_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> None:
+    def free_blocks(
+        self, ordered_blocks: Iterable[KVCacheBlock], evict_first: bool = False
+    ) -> None:
         """Free a list of blocks. The blocks should be ordered by their
         eviction priority, where the first block will be evicted first.
 
         Args:
             ordered_blocks: A list of blocks to free ordered by their eviction
                 priority.
+            evict_first: Also put freed cached blocks at the front of the free
+                queue, so they are evicted before other cached blocks. For
+                blocks whose contents another tier already holds.
 
         """
         # Identify blocks with hash (LRU cache) and without it (never match APC)
         blocks_to_evict_last = []
         blocks_to_evict_first = []
         other_pools: dict[BlockPool, list[KVCacheBlock]] = {}
+        local: list[KVCacheBlock] = []
         for block in ordered_blocks:
             if block.is_null:  # never pooled; its ref_cnt is not maintained
                 continue
-            if block.pool is not None and block.pool is not self._weak_self:
-                pool = block.pool()
-                if pool is not None:
-                    other_pools.setdefault(pool, []).append(block)
+            pool = block_owner(block)
+            if pool is not None and pool is not self:
+                other_pools.setdefault(pool, []).append(block)
                 continue
+            if not block.is_null:
+                local.append(block)
+        if self._id_pool is not None and local:
+            zeros = set(self._id_pool.release([b.block_id for b in local]))
+        else:
+            zeros = None
+        pinned: list[KVCacheBlock] = []
+        queue = self.free_block_queue if self.soft_pin else None
+        for block in local:
             block.ref_cnt -= 1
             if block.ref_cnt == 0:
-                if block.block_hash is None or not self.enable_caching:
-                    # LIFO reuse of non-cached blocks for better GPU locality.
+                if block.block_hash is None or not self.enable_caching or evict_first:
+                    # LIFO reuse of non-cached blocks for better GPU locality,
+                    # and of cached ones when asked to evict them first.
                     blocks_to_evict_first.append(block)
+                elif queue is not None and queue.is_pinned(block):  # type: ignore[attr-defined]
+                    pinned.append(block)
+                    continue
                 else:
                     # FIFO reuse of cached blocks for LRU eviction behavior.
                     blocks_to_evict_last.append(block)
+                if queue is not None:
+                    queue.clear_pin(block)  # type: ignore[attr-defined]
+        if zeros is not None:
+            py_zeros = {
+                b.block_id for b in blocks_to_evict_first + blocks_to_evict_last
+            }
+            if zeros != py_zeros:
+                raise RuntimeError(f"free release desync cpp={zeros} py={py_zeros}")
 
         # Blocks to reuse first are prepended to the front of the free queue.
-        self.free_block_queue.prepend_n(blocks_to_evict_first)
+        self._prepend_free(blocks_to_evict_first)
         # Blocks to reuse last are appended to the end of the free queue.
-        self.free_block_queue.append_n(blocks_to_evict_last)
+        self._append_free(blocks_to_evict_last)
+        if pinned:
+            self.free_block_queue.append_pinned_n(pinned)  # type: ignore[attr-defined]
+        if self._shadow is not None and local:
+            self._shadow.free_blocks(
+                [b.block_id for b in local],
+                [
+                    b.block_id
+                    for b in blocks_to_evict_first + blocks_to_evict_last + pinned
+                ],
+                evict_first,
+            )
         for pool, blocks in other_pools.items():
-            pool.free_blocks(blocks)
+            pool.free_blocks(blocks, evict_first=evict_first)
+
+    def set_soft_pins(self, blocks: Iterable[KVCacheBlock], until: int) -> None:
+        """Mark held blocks (a preempted request's): if freed before step
+        ``until`` they are reused after every other free block (S4b)."""
+        if not self.soft_pin:
+            return
+        local: list[KVCacheBlock] = []
+        other_pools: dict[BlockPool, list[KVCacheBlock]] = {}
+        for block in blocks:
+            pool = block_owner(block)
+            if pool is not None and pool is not self:
+                other_pools.setdefault(pool, []).append(block)
+            elif not block.is_null:
+                local.append(block)
+        self.free_block_queue.set_pins(local, until)  # type: ignore[attr-defined]
+        if self._shadow is not None and local:
+            self._shadow.set_soft_pins([b.block_id for b in local], until)
+        for pool, pool_blocks in other_pools.items():
+            pool.set_soft_pins(pool_blocks, until)
+
+    def expire_soft_pins(self, now: int) -> int:
+        """Advance the pin clock to scheduler step ``now``."""
+        if not self.soft_pin:
+            return 0
+        moved = self.free_block_queue.expire(now)  # type: ignore[attr-defined]
+        if self._shadow is not None:
+            self._shadow.expire_soft_pins(now, moved)
+        return moved
+
+    def get_num_soft_pinned(self) -> int:
+        if not self.soft_pin:
+            return 0
+        return self.free_block_queue.num_pinned  # type: ignore[attr-defined]
 
     def evict_blocks(self, block_ids: set[int]) -> None:
         """Evict blocks from the prefix cache by their block IDs.
@@ -926,7 +1230,10 @@ class BlockPool:
         # Remove all hashes from all blocks.
         for block in self.blocks:
             block.reset_hash()
-        self.free_block_queue.reset_cached_head()
+        if self.soft_pin:
+            self.free_block_queue.reset_pins()  # type: ignore[attr-defined]
+        if self._shadow is not None:
+            self._shadow.reset_prefix_cache()
 
         if self.metrics_collector:
             self.metrics_collector.reset()
@@ -945,7 +1252,14 @@ class BlockPool:
             The number of free blocks.
 
         """
-        return self.free_block_queue.num_free_blocks
+        n = self.free_block_queue.num_free_blocks
+        if self._id_pool is not None and self._id_pool.num_free != n:
+            raise RuntimeError(
+                f"BlockPool num_free desync: py={n} cpp={self._id_pool.num_free}"
+            )
+        if self._shadow is not None:
+            self._shadow.check_num_free(n)
+        return n
 
     def get_num_uncached_free_blocks(self, limit: int) -> int:
         """Count, up to `limit`, the leading uncached free blocks that

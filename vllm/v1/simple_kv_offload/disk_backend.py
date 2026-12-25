@@ -304,7 +304,8 @@ class DiskBackend:
                 prev[0].synchronize()
                 self._writev_slot(buf_slot, prev[1])
 
-            copy_blocks([gpu_blk], [buf_slot], self._store_params)
+            with torch.cuda.stream(stream):
+                copy_blocks([gpu_blk], [buf_slot], self._store_params)
             ev = torch.Event()
             ev.record(stream)
             pending[buf_slot] = (ev, disk_slot * self._total_block_bytes)
@@ -333,7 +334,8 @@ class DiskBackend:
 
             self._readv_slot(buf_slot, disk_slot * self._total_block_bytes)
 
-            copy_blocks([buf_slot], [gpu_blk], self._load_params)
+            with torch.cuda.stream(stream):
+                copy_blocks([buf_slot], [gpu_blk], self._load_params)
             ev = torch.Event()
             ev.record(stream)
             prev_dma_events[buf_slot] = ev

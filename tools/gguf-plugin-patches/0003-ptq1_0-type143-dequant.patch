@@ -1,0 +1,239 @@
+--- /dev/null
++++ tetnic-prod-1gpu-plugin-bonsai1/build_ext.py    2026-11-29 23:38:25.000000000 +0800
+@@ -0,0 +1,10 @@
++# tetnic: rebuild vllm_gguf_plugin/_C_gguf in place (same sources/flags as the plugin setup.py), sm_70.
++import os, sys, torch
++from setuptools import setup
++from torch.utils.cpp_extension import BuildExtension, CUDAExtension
++nvcc=["-O3","--use_fast_math","-std=c++17","-DUSE_CUDA"]
++setup(name="vllm_gguf_plugin_ext", ext_modules=[CUDAExtension(name="vllm_gguf_plugin._C_gguf",
++  sources=["vllm_gguf_plugin/csrc/torch_bindings.cpp","vllm_gguf_plugin/csrc/gguf/gguf_kernel.cu"],
++  include_dirs=[os.path.abspath("vllm_gguf_plugin/csrc"),os.path.abspath("vllm_gguf_plugin/csrc/gguf")],
++  py_limited_api=True, extra_compile_args={"cxx":["-O3","-std=c++17"],"nvcc":nvcc})],
++  cmdclass={"build_ext":BuildExtension}, options={"bdist_wheel":{"py_limited_api":"cp310"}})
+
+--- tetnic-prod-1gpu-plugin-tmblas2/gguf/constants.py    2026-11-29 23:33:27.000000000 +0800
++++ tetnic-prod-1gpu-plugin-bonsai1/gguf/constants.py    2026-11-29 23:38:25.000000000 +0800
+@@ -4091,6 +4091,8 @@ class GGMLQuantizationType(IntEnum):
+     MXFP4   = 39
+     NVFP4   = 40
+     Q1_0    = 41
++    PQ2_0   = 142  # PrismML-private 2-bit, group 128 (tetnic 2026-11-29)
++    PTQ1_0  = 143  # PrismML-private ternary, group 128 (Ternary-Bonsai; tetnic 2026-11-29)
+ 
+ 
+ class ExpertGatingFuncType(IntEnum):
+@@ -4264,6 +4266,8 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
+     GGMLQuantizationType.MXFP4:   (32, 1 + 16),
+     GGMLQuantizationType.NVFP4:   (64, 4 + 32),
+     GGMLQuantizationType.Q1_0:    (128, 2 + 16),
++    GGMLQuantizationType.PQ2_0:   (128, 2 + 32),
++    GGMLQuantizationType.PTQ1_0:  (128, 2 + 2 + 24),
+ }
+ 
+ 
+
+--- /dev/null
++++ tetnic-prod-1gpu-plugin-bonsai1/test_ptq1_0.py    2026-11-29 23:38:25.000000000 +0800
+@@ -0,0 +1,69 @@
++"""PTQ1_0 parity: tetnic CUDA dequant (csrc/gguf/ptq1_0.cuh) vs a numpy port of PrismML's reference
++dequantize_row_ptq1_0 (ggml-quants.c), on real tensors from the Ternary-Bonsai GGUF.
++
++usage: python test_ptq1_0.py <bonsai.gguf> [n_tensors]
++Run with PYTHONPATH=<dev plugin dir> so `gguf` and `vllm_gguf_plugin._C_gguf` come from the dev copy.
++"""
++import sys
++import numpy as np
++import torch
++
++import gguf
++
++QK = 128
++POW3 = np.array([1, 3, 9, 27, 81, 243], dtype=np.uint16)
++
++
++def ref_dequant(raw: np.ndarray) -> np.ndarray:
++    """raw: uint8 [nblocks, 28] -> float32 [nblocks, 128], exactly the reference arithmetic."""
++    qs = raw[:, :24].astype(np.uint16)
++    qh = raw[:, 24:26].astype(np.uint16)
++    d = raw[:, 26:28].copy().view(np.float16).astype(np.float32)[:, 0]
++    out = np.empty((raw.shape[0], QK), dtype=np.float32)
++    pos = 0
++    # stage c=16 over qs[0:16], then c=8 over qs[16:24] (32 does not fit 24 bytes)
++    for j0, c in ((0, 16), (16, 8)):
++        for n in range(5):
++            q = (qs[:, j0:j0 + c] * POW3[n]) & 0xFF
++            xi = ((q * 3) >> 8).astype(np.int16) - 1
++            out[:, pos:pos + c] = xi.astype(np.float32) * d[:, None]
++            pos += c
++    for n in range(4):
++        q = (qh * POW3[n]) & 0xFF
++        xi = ((q * 3) >> 8).astype(np.int16) - 1
++        out[:, pos:pos + 2] = xi.astype(np.float32) * d[:, None]
++        pos += 2
++    assert pos == QK
++    return out
++
++
++def main():
++    path = sys.argv[1]
++    limit = int(sys.argv[2]) if len(sys.argv) > 2 else 6
++    import os; torch.ops.load_library(os.path.join(os.environ.get("PLUGIN_DIR", "."), "vllm_gguf_plugin/_C_gguf.abi3.so"))
++    r = gguf.GGUFReader(path)
++    t143 = [t for t in r.tensors if int(t.tensor_type) == 143]
++    print(f"PTQ1_0 tensors: {len(t143)}")
++    # small ones first (norm-sized attn tensors), plus the embedding row slice
++    picks = sorted(t143, key=lambda t: t.n_bytes)[:limit]
++    worst = 0.0
++    for t in picks:
++        raw = np.asarray(t.data, dtype=np.uint8).reshape(-1, 28)
++        rows = int(t.shape[-1]) if len(t.shape) > 1 else 1
++        cols = int(t.shape[0])
++        ref = ref_dequant(raw).reshape(rows, cols)
++        W = torch.from_numpy(np.ascontiguousarray(np.asarray(t.data, dtype=np.uint8)).reshape(rows, -1)).cuda()
++        for dt in (torch.float32, torch.float16):
++            got = torch.ops._C_gguf.ggml_dequantize(W, 143, rows, cols, dt).float().cpu().numpy()
++            want = ref if dt == torch.float32 else ref.astype(np.float16).astype(np.float32)
++            diff = float(np.max(np.abs(got - want)))
++            exact = bool(np.array_equal(got, want))
++            worst = max(worst, diff)
++            print(f"{t.name:40s} {rows}x{cols} {str(dt):14s} exact={exact} maxdiff={diff:.3g}")
++        tern = np.unique(np.sign(ref))
++        print(f"   distinct signs {tern}, nonzero frac {np.count_nonzero(ref) / ref.size:.3f}")
++    print("RESULT", "PASS" if worst == 0.0 else f"FAIL worst={worst}")
++
++
++if __name__ == "__main__":
++    main()
+
+--- tetnic-prod-1gpu-plugin-tmblas2/vllm_gguf_plugin/csrc/gguf/dequantize.cuh    2026-11-29 23:33:27.000000000 +0800
++++ tetnic-prod-1gpu-plugin-bonsai1/vllm_gguf_plugin/csrc/gguf/dequantize.cuh    2026-11-29 23:38:25.000000000 +0800
+@@ -1,4 +1,5 @@
+ // copied and adapted from https://github.com/ggerganov/llama.cpp/blob/b2899/ggml-cuda/convert.cu
++#include "ptq1_0.cuh"  // tetnic: PTQ1_0 (type 143), Ternary-Bonsai
+ // Dequant functions
+ static __device__ __forceinline__ void dequantize_q4_0(const void * vx, const int ib, const int iqs, dfloat2 & v){
+     const block_q4_0 * x = (const block_q4_0 *) vx;
+@@ -565,6 +566,8 @@ static to_cuda_ggml_t<dst_t> ggml_get_to_cuda(int64_t type) {
+             return dequantize_row_iq4_xs_cuda;
+         case 29:
+             return dequantize_row_iq1_m_cuda;
++        case GGML_TYPE_PTQ1_0_ID:
++            return dequantize_row_ptq1_0_cuda<dst_t>;
+         default:
+             return nullptr;
+     }
+
+--- /dev/null
++++ tetnic-prod-1gpu-plugin-bonsai1/vllm_gguf_plugin/csrc/gguf/ptq1_0.cuh    2026-11-29 23:38:25.000000000 +0800
+@@ -0,0 +1,67 @@
++// PTQ1_0 (GGML type 143): PrismML ternary, base-3 trit packing at group 128, one fp16 scale per group.
++// Used by Ternary-Bonsai-2.5-27B. Format and reference dequantizer: PrismML-Eng/llama.cpp (MIT),
++// ggml/src/ggml-common.h block_ptq1_0 and ggml-quants.c dequantize_row_ptq1_0. The digit step below
++// (multiply by 3, the carry out of the low byte is the next base-3 digit) is the same arithmetic as the
++// reference's ((uint8)(q * 3^n) * 3) >> 8; credit PrismML for the packed-lane form of that idea.
++//
++// tetnic-vllm, Claude 2026-11-29. Layout of one 128-weight block (28 bytes):
++//   qs[0..15]  : value 16*n + m      is base-3 digit n (n = 0..4, most significant first) of qs[m]
++//   qs[16..23] : value 80 + 8*n + m  is digit n of qs[16 + m]
++//   qh[0..1]   : value 120 + 2*n + h is digit n (n = 0..3) of qh[h]
++//   weight = (digit - 1) * d
++#pragma once
++
++#include <cuda_fp16.h>
++#include <cuda_bf16.h>
++#include <stdint.h>
++
++#define QK_PTQ1_0 128
++#define GGML_TYPE_PTQ1_0_ID 143
++
++typedef struct {
++    uint8_t qs[24];
++    uint8_t qh[2];
++    half    d;
++} block_ptq1_0;
++static_assert(sizeof(block_ptq1_0) == 28, "wrong ptq1_0 block size/padding");
++
++// Next base-3 digit (0, 1, 2) of an 8-bit fixed-point remainder; advances the remainder.
++static __device__ __forceinline__ int ptq1_0_digit(uint32_t & r) {
++    const uint32_t w = r * 3u;
++    r = w & 0xFFu;
++    return (int)(w >> 8);
++}
++
++// 32 threads per PTQ1_0 block: threads 0..15 own qs[0..15], 16..23 own qs[16..23], 24..25 own qh[0..1].
++template <typename dst_t>
++static __global__ void dequantize_block_ptq1_0(const void * __restrict__ vx, dst_t * __restrict__ y, const int64_t nb) {
++    const int64_t ib = (int64_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
++    const int lane = threadIdx.x & 31;
++    if (ib >= nb || lane >= 26) return;
++    const block_ptq1_0 * x = (const block_ptq1_0 *) vx + ib;
++    const float d = __half2float(x->d);
++    dst_t * out = y + ib * QK_PTQ1_0;
++    if (lane < 16) {
++        uint32_t r = x->qs[lane];
++#pragma unroll
++        for (int n = 0; n < 5; ++n) out[16 * n + lane] = (dst_t)((float)(ptq1_0_digit(r) - 1) * d);
++    } else if (lane < 24) {
++        const int m = lane - 16;
++        uint32_t r = x->qs[lane];
++#pragma unroll
++        for (int n = 0; n < 5; ++n) out[80 + 8 * n + m] = (dst_t)((float)(ptq1_0_digit(r) - 1) * d);
++    } else {
++        const int h = lane - 24;
++        uint32_t r = x->qh[h];
++#pragma unroll
++        for (int n = 0; n < 4; ++n) out[120 + 2 * n + h] = (dst_t)((float)(ptq1_0_digit(r) - 1) * d);
++    }
++}
++
++template <typename dst_t>
++static void dequantize_row_ptq1_0_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
++    const int64_t nb = k / QK_PTQ1_0;
++    constexpr int blocks_per_cta = 8;   // 256 threads
++    const int64_t grid = (nb + blocks_per_cta - 1) / blocks_per_cta;
++    dequantize_block_ptq1_0<dst_t><<<(unsigned)grid, 32 * blocks_per_cta, 0, stream>>>(vx, y, nb);
++}
+
+--- tetnic-prod-1gpu-plugin-tmblas2/vllm_gguf_plugin/ops.py    2026-11-29 23:33:27.000000000 +0800
++++ tetnic-prod-1gpu-plugin-bonsai1/vllm_gguf_plugin/ops.py    2026-11-29 23:38:25.000000000 +0800
+@@ -101,6 +101,17 @@ def _cuda_kernel_available(op_name: str, quant_type: int | None = None) -> bool:
+     return int(quant_type) in _CUDA_GEMV_QUANT_TYPES
+ 
+ 
++# tetnic 2026-11-29: types with a CUDA dequantiser but no GEMV/GEMM kernel in _C_gguf (yet).
++# 143 = PTQ1_0 (PrismML ternary, Ternary-Bonsai), csrc/gguf/ptq1_0.cuh.
++_CUDA_DEQUANT_EXTRA_TYPES = frozenset({143})
++
++
++def _cuda_dequant_kernel_available(quant_type: int) -> bool:
++    return _cuda_kernel_available("ggml_dequantize", quant_type) or (
++        int(quant_type) in _CUDA_DEQUANT_EXTRA_TYPES and _cuda_kernel_available("ggml_dequantize")
++    )
++
++
+ def _cuda_gemm_kernel_available(op_name: str, quant_type: int) -> bool:
+     return _cuda_kernel_available(op_name) and int(quant_type) in _CUDA_GEMM_QUANT_TYPES
+ 
+@@ -181,7 +192,7 @@ if (
+ def ggml_dequantize(
+     W: torch.Tensor, quant_type: int, m: int, n: int, dtype: torch.dtype | None
+ ) -> torch.Tensor:
+-    if _cuda_kernel_available("ggml_dequantize", quant_type):
++    if _cuda_dequant_kernel_available(quant_type):
+         return torch.ops._C_gguf.ggml_dequantize(W, quant_type, m, n, dtype)
+     if not W.is_cuda:
+         # No CUDA kernels AND a CPU-resident payload: this is the non-NVIDIA /
+
+--- tetnic-prod-1gpu-plugin-tmblas2/vllm_gguf_plugin/quantization/utils.py    2026-11-29 23:33:27.000000000 +0800
++++ tetnic-prod-1gpu-plugin-bonsai1/vllm_gguf_plugin/quantization/utils.py    2026-11-29 23:38:25.000000000 +0800
+@@ -70,6 +70,8 @@ IMATRIX_QUANT_TYPES = {
+     WeightType.IQ4_XS,
+     WeightType.IQ4_NL,
+ }
+-DEQUANT_TYPES = STANDARD_QUANT_TYPES | KQUANT_TYPES | IMATRIX_QUANT_TYPES
++# tetnic 2026-11-29: PrismML ternary (Ternary-Bonsai). Dequant kernel in csrc/gguf/ptq1_0.cuh.
++TERNARY_QUANT_TYPES = {WeightType.PTQ1_0}
++DEQUANT_TYPES = STANDARD_QUANT_TYPES | KQUANT_TYPES | IMATRIX_QUANT_TYPES | TERNARY_QUANT_TYPES
+ MMVQ_QUANT_TYPES = STANDARD_QUANT_TYPES | KQUANT_TYPES | IMATRIX_QUANT_TYPES
+ MMQ_QUANT_TYPES = STANDARD_QUANT_TYPES | KQUANT_TYPES

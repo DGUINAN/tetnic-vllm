@@ -117,6 +117,11 @@ _TEXT_GENERATION_MODELS = {
         "vllm.models.qwen4_exp",
         "Qwen4ExpForCausalLM",
     ),
+    # tetnic: Flash-Next GGUF on the vendored Strata kernels (progress-reports/STRATA-INTEGRATION.md)
+    "Qwen4ExpStrataForCausalLM": (
+        "vllm.models.qwen4_exp.strata.vllm_model",
+        "Qwen4ExpStrataForCausalLM",
+    ),
     "Glm4ForCausalLM": ("glm4", "Glm4ForCausalLM"),
     "Glm4MoeForCausalLM": ("glm4_moe", "Glm4MoeForCausalLM"),
     "Glm4MoeLiteForCausalLM": ("glm4_moe_lite", "Glm4MoeLiteForCausalLM"),
@@ -211,6 +216,7 @@ _TEXT_GENERATION_MODELS = {
     "PhiMoEForCausalLM": ("phimoe", "PhiMoEForCausalLM"),
     "Plamo3ForCausalLM": ("plamo3", "Plamo3ForCausalLM"),
     "Qwen3ForCausalLM": ("qwen3", "Qwen3ForCausalLM"),
+    "Spark2_5ForCausalLM": ("spark2_5", "Spark2_5ForCausalLM"),
     "Qwen3MoeForCausalLM": ("qwen3_moe", "Qwen3MoeForCausalLM"),
     "Qwen3_5ForCausalLM": ("vllm.models.qwen3_5", "Qwen3_5ForCausalLM"),
     "Qwen3_5MoeForCausalLM": ("vllm.models.qwen3_5", "Qwen3_5MoeForCausalLM"),
@@ -1035,7 +1041,7 @@ _OOT_SUPPORTED_MODELS = {
 }
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _ModelInfo:
     architecture: str
     is_text_generation_model: bool

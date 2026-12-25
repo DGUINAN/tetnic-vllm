@@ -215,6 +215,12 @@ def _utf8_token_offsets(pieces: list[bytes], text: str) -> list[int]:
     offsets.extend([len(text)] * (len(pieces) - token_index))
     return offsets
 
+# Incremental detokenization holds a token back while the decoded text ends in
+# an incomplete UTF-8 sequence. A code point spans at most 4 byte-fallback
+# tokens, so a longer run is malformed output; it is flushed as replacement
+# characters so that per-token decode cost stays bounded (upstream vLLM #63668).
+MAX_PENDING_TOKENS = 16
+
 
 def _replace_none_with_empty(tokens: list[str | None]):
     for i, token in enumerate(tokens):
@@ -516,7 +522,15 @@ def detokenize_incrementally(
             spaces_between_special_tokens=spaces_between_special_tokens,
         )
 
-    if len(new_text) <= len(prefix_text) or new_text.endswith("�"):
+    # num_pending counts tokens held back BEYOND read_offset, in the same
+    # (sliced) coordinates as output_tokens: read_offset - window_start is its
+    # index inside output_tokens. Subtracting the absolute read_offset from a
+    # sliced length went negative once the window advanced, so the hold never
+    # released and the per-step window grew without bound.
+    num_pending = len(output_tokens) - (read_offset - window_start)
+    if (
+        len(new_text) <= len(prefix_text) or new_text.endswith("�")
+    ) and num_pending < MAX_PENDING_TOKENS:
         # utf-8 char at the end means it's a potential unfinished byte sequence
         # from byte fallback tokenization.
         # If it's in the middle, it's probably a real invalid id generated

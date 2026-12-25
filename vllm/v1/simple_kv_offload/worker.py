@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Worker-side handler for SimpleCPUOffloadConnector."""
 
+import time
 import mmap
 from typing import TYPE_CHECKING
 
@@ -14,10 +15,20 @@ from vllm.utils.host_memory import (
     pin_tensor,
     unpin_tensor,
 )
-from vllm.utils.torch_utils import PIN_MEMORY
-from vllm.v1.simple_kv_offload.copy_backend import DmaCopyBackend
+from vllm.v1.simple_kv_offload.copy_backend import (
+    BackingCopySpec,
+    DmaCopyBackend,
+    MultiBackingDmaCopyBackend,
+)
 from vllm.v1.simple_kv_offload.disk_backend import DiskBackend
 from vllm.v1.simple_kv_offload.host_buffer import alloc_host_buffer
+from vllm.v1.simple_kv_offload.host_settings import host_tier_settings, resolve_pin
+from vllm.v1.simple_kv_offload.tier_pools import (
+    backing_bases,
+    backing_num_blocks,
+    host_blocks_per_backing,
+    transfer_backings,
+)
 from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadMetadata,
     SimpleCPUOffloadWorkerMetadata,
@@ -28,6 +39,14 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 
 logger = init_logger(__name__)
+
+
+def _copy_streams() -> tuple[torch.cuda.Stream, torch.cuda.Stream]:
+    """(load, store) streams. VLLM_KV_HOST_STREAM_PRIORITY=low (default) lets
+    KV cache I/O yield to compute; normal competes with it."""
+    low_pri, normal_pri = torch.cuda.Stream.priority_range()
+    pri = low_pri if host_tier_settings().stream_priority == "low" else normal_pri
+    return torch.cuda.Stream(priority=pri), torch.cuda.Stream(priority=pri)
 
 
 class SimpleCPUOffloadWorker:
@@ -92,6 +111,10 @@ class SimpleCPUOffloadWorker:
         self._pending_store_event_indices: set[int] = set()
         # Completed store events to report via build_connector_worker_meta
         self._completed_store_events: dict[int, int] = {}
+        # Sync preemption snapshots (S5d) in flight: (event_idx, copy done).
+        # Kept apart from _store_events, whose high-water-mark polling relies
+        # on FIFO completion of the store queue.
+        self._snapshot_events: list[tuple[int, torch.Event]] = []
 
     def register_kv_caches(self, kv_caches: "KVCacheViews") -> None:
         """Register GPU KV caches and allocate pinned CPU tensors.
@@ -106,29 +129,48 @@ class SimpleCPUOffloadWorker:
             logger.warning("No KV caches to offload.")
             return
 
-        self.device = memory.base_tensors[0].device
+        self.device = next(iter(kv_caches.values())).device
+
+        assert self.kv_cache_config is not None
+        assert self.kv_cache_config.kv_cache_tensors
 
         # The DMA backend copies blocks as base + block_id * stride(0), so every
-        # entry is a [num_blocks, block_bytes] view of one segment.
-        assert self.kv_cache_config is not None
-        num_blocks = self.kv_cache_config.pool_num_blocks(0)
-        device_segments = [s for s in memory.segments if s.pool == 0]
-        unique_gpu_caches = {
-            str(index): memory.span_view(segment, num_blocks)
-            for index, segment in enumerate(device_segments)
-        }
+        # region is a [num_blocks, block_bytes] view. Block bytes come from each
+        # tensor's placement -- layers in one allocation can differ in page size.
+        unique_gpu_caches: dict[str, torch.Tensor] = {}
+        seen: set[tuple[torch.device, int]] = set()
+        # Page-class pools: only the transfer pool is mirrored. Its block ids
+        # must never be copied through another pool's rows (draft slab).
+        cfg = self.kv_cache_config
+        backings = {getattr(t, "backing_id", 0) for t in cfg.kv_cache_tensors}
+        transfer_layers = (
+            {n for g in cfg.transfer_groups for n in g.layer_names}
+            if len(backings) > 1
+            else None
+        )
+        if len(transfer_backings(cfg)) > 1:
+            self._register_multi_backing(kv_caches, transfer_backings(cfg))
+            return
+        for kv_cache_tensor in self.kv_cache_config.kv_cache_tensors:
+            if transfer_layers is not None and not any(
+                n in transfer_layers for n in kv_cache_tensor.layers
+            ):
+                continue
+            self._add_regions(kv_cache_tensor, kv_caches, unique_gpu_caches, seen)
 
-        total_bytes_per_block = sum(s.block_stride for s in device_segments)
+        # Compute per-tensor bytes_per_block. Tensors may have different
+        # page_size_bytes (e.g., layers of one group with varying head_size).
+        per_tensor_bpb = [
+            t.stride(0) * t.element_size() for t in unique_gpu_caches.values()
+        ]
+        total_bytes_per_block = sum(per_tensor_bpb)
 
         self.num_cpu_blocks = self._resolve_num_cpu_blocks(
             self.disk_capacity_bytes if self.disk_mode else self.cpu_capacity_bytes,
             total_bytes_per_block,
         )
 
-        # Use lowest priority so KV cache I/O yields to compute streams.
-        low_pri, _ = torch.cuda.Stream.priority_range()
-        self.load_stream = torch.cuda.Stream(priority=low_pri)
-        self.store_stream = torch.cuda.Stream(priority=low_pri)
+        self.load_stream, self.store_stream = _copy_streams()
 
         self.gpu_kv_caches = unique_gpu_caches
 
@@ -136,6 +178,129 @@ class SimpleCPUOffloadWorker:
             self._init_disk_mode(unique_gpu_caches, total_bytes_per_block, self.device)
         else:
             self._init_cpu_mode(unique_gpu_caches, total_bytes_per_block, self.device)
+
+    def _add_regions(
+        self,
+        kv_cache_tensor,
+        kv_caches: dict[str, torch.Tensor],
+        unique_gpu_caches: dict[str, torch.Tensor],
+        seen: set[tuple[torch.device, int]],
+    ) -> None:
+        """Add one KV cache tensor's [num_blocks, block_bytes] regions."""
+        name = next((n for n in kv_cache_tensor.layers if n in kv_caches), None)
+        if name is None:
+            return
+        num_layers = len(kv_cache_tensor.layers)
+        block_bytes = kv_cache_tensor.block_stride
+        num_blocks = self.kv_cache_config.num_blocks_of(kv_cache_tensor)
+        blocks_span = num_blocks * block_bytes
+        layer_outermost = kv_cache_tensor.layer_stride >= blocks_span
+        if layer_outermost:
+            # One region per layer, or per KV head group under LHBNC.
+            start = kv_cache_tensor.offset
+            span = num_layers * kv_cache_tensor.layer_stride
+            layer_names = kv_cache_tensor.layers
+        else:
+            start = 0
+            span = blocks_span
+            layer_names = kv_cache_tensor.layers[:1]
+
+        cache = kv_caches[name]
+        raw = torch.empty(0, dtype=torch.int8, device=cache.device).set_(
+            cache.untyped_storage()
+        )
+        assert raw.numel() >= start + span, (
+            f"KV cache {name!r} storage has {raw.numel()} bytes, smaller than "
+            f"the {span} bytes it places at offset {start}"
+        )
+        regions = raw[start : start + span].view(-1, num_blocks, block_bytes)
+        groups_per_layer, remainder = divmod(len(regions), len(layer_names))
+        assert remainder == 0, (
+            f"KV cache {name!r} places {len(layer_names)} layers in "
+            f"{len(regions)} block-strided regions"
+        )
+        for idx, region in enumerate(regions):
+            key = (region.device, region.data_ptr())
+            if key in seen:
+                continue
+            seen.add(key)
+            layer_name = layer_names[idx // groups_per_layer]
+            key_name = (
+                layer_name
+                if groups_per_layer == 1
+                else f"{layer_name}.{idx % groups_per_layer}"
+            )
+            unique_gpu_caches[key_name] = region
+
+    def _register_multi_backing(
+        self, kv_caches: dict[str, torch.Tensor], backings: list[int]
+    ) -> None:
+        """Page-class pools with every backing transferable (VLLM_KV_HOST_DRAFT):
+        one set of GPU regions and pinned host tensors per backing. Transfers
+        carry global ids (``tier_pools``); the copy backend splits them."""
+        cfg = self.kv_cache_config
+        assert cfg is not None
+        if self.disk_mode:
+            raise ValueError("SimpleCPU disk mode supports one transferable backing")
+        if self._num_cpu_blocks_override is not None:
+            raise ValueError(
+                "num_cpu_blocks sizes one host pool; page-class pools with "
+                "VLLM_KV_HOST_DRAFT=1 have one per backing"
+            )
+        transfer_layers = {n for g in cfg.transfer_groups for n in g.layer_names}
+        settings = host_tier_settings()
+        host_blocks = host_blocks_per_backing(
+            cfg, self.cpu_capacity_bytes, backings, settings.draft_fraction
+        )
+        gpu_bases = backing_bases(cfg, backings)
+        cpu_base = 0
+        parts: list[BackingCopySpec] = []
+        self.gpu_kv_caches, self.cpu_kv_caches = {}, {}
+        seen: set[tuple[torch.device, int]] = set()
+        pin_memory = resolve_pin(settings)
+        for b in backings:
+            regions: dict[str, torch.Tensor] = {}
+            for t in cfg.kv_cache_tensors:
+                if t.backing_id != b or t.host_resident:
+                    continue
+                if not any(n in transfer_layers for n in t.layers):
+                    continue
+                self._add_regions(t, kv_caches, regions, seen)
+            n_cpu = host_blocks[b]
+            host: dict[str, torch.Tensor] = {}
+            for name, gpu_tensor in regions.items():
+                # As upstream #64345: a CPU block is loaded only after a
+                # completed GPU-to-CPU store, so no zero fill.
+                tensor = torch.empty(
+                    (n_cpu,) + gpu_tensor.shape[1:], dtype=gpu_tensor.dtype, device="cpu"
+                )
+                if pin_memory:
+                    pin_tensor(tensor)
+                host[name] = tensor
+            parts.append(
+                BackingCopySpec(
+                    gpu_base=gpu_bases[b],
+                    gpu_blocks=backing_num_blocks(cfg, b),
+                    cpu_base=cpu_base,
+                    gpu_caches=regions,
+                    cpu_caches=host,
+                )
+            )
+            bpb = sum(t.stride(0) * t.element_size() for t in regions.values())
+            logger.info(
+                "SimpleCPUOffloadWorker [CPU]: backing %d: %d tensors, %d CPU "
+                "blocks (%.2f GB), global ids gpu+%d cpu+%d",
+                b, len(regions), n_cpu, n_cpu * bpb / (1024**3), gpu_bases[b], cpu_base,
+            )
+            cpu_base += n_cpu
+            self.gpu_kv_caches.update({f"b{b}.{k}": v for k, v in regions.items()})
+            self.cpu_kv_caches.update({f"b{b}.{k}": v for k, v in host.items()})
+        self.num_cpu_blocks = cpu_base
+        self.load_stream, self.store_stream = _copy_streams()
+        backend = MultiBackingDmaCopyBackend()
+        assert self.device is not None
+        backend.init_multi(parts, self.device, self.load_stream, self.store_stream)
+        self._backend = backend
 
     def _resolve_num_cpu_blocks(self, capacity_bytes: int, bytes_per_block: int) -> int:
         local_capacity = capacity_bytes // bytes_per_block
@@ -191,10 +356,12 @@ class SimpleCPUOffloadWorker:
             (self.num_cpu_blocks * total_bytes_per_block) / (1024**3),
         )
 
-        pin_memory = PIN_MEMORY
+        pin_memory = resolve_pin(host_tier_settings())
         if not pin_memory:
             logger.warning(
-                "Pinned memory not available. CPU offload performance may be degraded."
+                "Host KV buffers are pageable (VLLM_KV_HOST_PIN=%s). CPU offload "
+                "performance may be degraded.",
+                host_tier_settings().pin,
             )
 
         self.cpu_kv_caches = self._alloc_cpu_caches(unique_gpu_caches, pin_memory)
@@ -335,6 +502,15 @@ class SimpleCPUOffloadWorker:
                 if req_ids := self._load_event_to_reqs.get(j):
                     finished_recving.update(req_ids)
 
+        if self._snapshot_events:
+            pending = []
+            for event_idx, event in self._snapshot_events:
+                if event.query():
+                    self._completed_store_events[event_idx] = 1
+                else:
+                    pending.append((event_idx, event))
+            self._snapshot_events = pending
+
         return None, finished_recving or None
 
     def build_connector_worker_meta(self) -> SimpleCPUOffloadWorkerMetadata | None:
@@ -355,10 +531,33 @@ class SimpleCPUOffloadWorker:
     def handle_preemptions(
         self, kv_connector_metadata: SimpleCPUOffloadMetadata
     ) -> None:
-        """Sync all in-flight transfers before preempted blocks are reused."""
-        if not kv_connector_metadata.need_flush:
-            return
-        self._flush_and_sync_all()
+        """Before this step touches any block: sync all in-flight transfers
+        before preempted blocks are reused, then copy the sync preemption
+        snapshot (GPU-ordered, see ``launch_store_before``; the CPU does not
+        wait for it)."""
+        if kv_connector_metadata.need_flush:
+            n = (
+                len(self._load_events)
+                + len(self._store_events)
+                + len(self._snapshot_events)
+            )
+            t0 = time.perf_counter()
+            self._flush_and_sync_all()
+            # VLLM_KV_HOST_PREEMPT_FLUSH=0 skips this wait (see host_settings).
+            logger.info(
+                "TETNIC_PREEMPT_FLUSH waited %.2f ms for %d in-flight transfer events",
+                (time.perf_counter() - t0) * 1e3,
+                n,
+            )
+        if kv_connector_metadata.snapshot_gpu_blocks:
+            backend = self._backend
+            assert isinstance(backend, DmaCopyBackend)
+            done = backend.launch_store_before(
+                kv_connector_metadata.snapshot_gpu_blocks,
+                kv_connector_metadata.snapshot_cpu_blocks,
+                torch.cuda.current_stream(),
+            )
+            self._snapshot_events.append((kv_connector_metadata.snapshot_event, done))
 
     def _flush_and_sync_all(self) -> None:
         """Synchronize all in-flight transfer events."""
@@ -371,6 +570,11 @@ class SimpleCPUOffloadWorker:
             event.synchronize()
             self._store_hwm = event_idx
         self._store_events.clear()
+
+        for event_idx, event in self._snapshot_events:
+            event.synchronize()
+            self._completed_store_events[event_idx] = 1
+        self._snapshot_events.clear()
 
     def _poll_stream_events(self, is_store: bool) -> int:
         """Non-blocking poll for completed events and return the high-water mark."""

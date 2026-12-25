@@ -57,6 +57,20 @@ void swap_blocks(torch::stable::Tensor& src, torch::stable::Tensor& dst,
   // synchronization.
   STD_TORCH_CHECK(block_mapping.device().is_cpu(),
                   "block_mapping must be on CPU");
+  STD_TORCH_CHECK(block_size_in_bytes > 0, "page length in bytes must be > 0");
+  STD_TORCH_CHECK(block_mapping.dim() == 2 && block_mapping.size(1) == 2,
+                  "block_mapping must be [n, 2] (src_page, dst_page)");
+
+  const int64_t src_bytes =
+      static_cast<int64_t>(src.numel()) * src.element_size();
+  const int64_t dst_bytes =
+      static_cast<int64_t>(dst.numel()) * dst.element_size();
+  STD_TORCH_CHECK(src_bytes % block_size_in_bytes == 0,
+                  "src is not an integer number of pages");
+  STD_TORCH_CHECK(dst_bytes % block_size_in_bytes == 0,
+                  "dst is not an integer number of pages");
+  const int64_t src_pages = src_bytes / block_size_in_bytes;
+  const int64_t dst_pages = dst_bytes / block_size_in_bytes;
 
   char* src_ptr = static_cast<char*>(src.data_ptr());
   char* dst_ptr = static_cast<char*>(dst.data_ptr());
@@ -70,9 +84,13 @@ void swap_blocks(torch::stable::Tensor& src, torch::stable::Tensor& dst,
   const int64_t* bm_ptr = block_mapping.const_data_ptr<int64_t>();
   const int64_t bm_stride0 = block_mapping.stride(0);
   const int64_t bm_stride1 = block_mapping.stride(1);
-  for (size_t i = 0; i < num_blocks; i++) {
+  for (int64_t i = 0; i < num_blocks; i++) {
     int64_t src_block_number = bm_ptr[i * bm_stride0];
     int64_t dst_block_number = bm_ptr[i * bm_stride0 + bm_stride1];
+    STD_TORCH_CHECK(src_block_number >= 0 && src_block_number < src_pages,
+                    "src page index out of range");
+    STD_TORCH_CHECK(dst_block_number >= 0 && dst_block_number < dst_pages,
+                    "dst page index out of range");
     int64_t src_offset = src_block_number * block_size_in_bytes;
     int64_t dst_offset = dst_block_number * block_size_in_bytes;
     cudaMemcpyAsync(dst_ptr + dst_offset, src_ptr + src_offset,
@@ -177,18 +195,26 @@ void swap_blocks_batch(const torch::stable::Tensor& src_ptrs,
     // VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS; chunk to honor the override.
     const int64_t max_desc = resolve_max_batch_descriptors();
     const int64_t step = max_desc <= 0 ? n : max_desc;
+    bool batch_ok = true;
     for (int64_t off = 0; off < n; off += step) {
       const int64_t cnt = std::min(step, n - off);
+      attrs_idx = 0;
+      fail_idx = 0;
       CUresult result = batch_fn(reinterpret_cast<CUdeviceptr*>(dst_data + off),
                                  reinterpret_cast<CUdeviceptr*>(src_data + off),
                                  reinterpret_cast<size_t*>(size_data + off),
                                  static_cast<size_t>(cnt), &attr, &attrs_idx, 1,
                                  &fail_idx, static_cast<CUstream>(stream));
-      STD_TORCH_CHECK(result == CUDA_SUCCESS,
-                      "cuMemcpyBatchAsync failed at index ", fail_idx,
-                      " with error ", result);
+      if (result != CUDA_SUCCESS) {
+        // Batch is an optimization. Do not EngineDead — per-copy async
+        // below is correct. 1Cat 1.5.0 TORCH_CHECKed here.
+        batch_ok = false;
+        break;
+      }
     }
-    return;
+    if (batch_ok) {
+      return;
+    }
   }
 #elif defined(USE_ROCM) && defined(HIP_VERSION) && HIP_VERSION >= 70100000
   // ROCm 7.1+ exposes hipMemcpyBatchAsync. ROCm 7.2.1-7.2.3 early-return
@@ -972,13 +998,24 @@ void reshape_and_cache_flash(
   }
 
   // Original FP8/auto path.
+  // NHD: [num_blocks, block_size, H_kv, D] — size(1) is page length.
+  // HND uses size(2) as page length; treating size(1) as block_size
+  // divides slots by head count. This path is NHD (FA-V100).
   int block_size = key_cache.size(1);
+  STD_TORCH_CHECK(block_size > 0, "page length (block_size) must be > 0");
+  STD_TORCH_CHECK(slot_mapping.size(0) <= key.size(0),
+                  "slot_mapping longer than key (would OOB the source)");
 
   int64_t key_stride = key.stride(0);
   int64_t value_stride = value.stride(0);
   int64_t block_stride = key_cache.stride(0);
   int64_t page_stride = key_cache.stride(1);
   int64_t head_stride = key_cache.stride(2);
+  // The logical shape is always [blocks, page, H_kv, D]; an HND-physical cache
+  // is a permuted view of it (head_stride > head_size) and the kernel handles
+  // it through page_stride/head_stride. Only reject overlapping heads.
+  STD_TORCH_CHECK(head_stride >= head_size,
+                  "KV cache heads overlap: head stride is smaller than head size");
 
   STD_TORCH_CHECK(key_cache.stride(0) == value_cache.stride(0));
   STD_TORCH_CHECK(k_scale.sizes().equals(v_scale.sizes()),

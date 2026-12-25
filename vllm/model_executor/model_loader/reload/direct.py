@@ -247,6 +247,10 @@ def _module_refusal(model: torch.nn.Module) -> str | None:
             # its post-load processing runs once per quant method (a guard on
             # the method, not the module): a reload would keep checkpoint bytes
             return f"humming ({name})"
+    for name, t in loadable_tensors(model):
+        # left unmaterialized by the loader (GGUF): no storage, so no layout
+        if isinstance(t, torch.nn.parameter.UninitializedTensorMixin):
+            return f"uninitialized parameter ({name})"
     return None
 
 

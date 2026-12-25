@@ -1464,6 +1464,11 @@ class GroupCoordinator:
             torch.distributed.destroy_process_group(self.cpu_group)
             del self.cpu_group
         if self.mq_broadcaster is not None:
+            # 1Cat #1557 B2: release zmq sockets + shm ring buffer on destroy
+            # so shutdown does not leak /dev/shm segments (credit 1Cat 5166c459f5).
+            self.mq_broadcaster.shutdown()
+            if self.mq_broadcaster.buffer is not None:
+                self.mq_broadcaster.buffer.close()
             self.mq_broadcaster = None
 
     def dispatch_router_logits(
@@ -2678,11 +2683,18 @@ def destroy_model_parallel():
 
 
 def destroy_distributed_environment():
-    global _WORLD, _NODE_COUNT
+    global _WORLD, _NODE_COUNT, _INNER_DP_WORLD
     if _WORLD:
         _WORLD.destroy()
     _WORLD = None
     _NODE_COUNT = None
+    # 1Cat #1557 B2 (credit 1Cat 5166c459f5): the inner-dp world group holds its
+    # own ring buffers; destroy it before dropping the reference (skip the
+    # degenerate alias where it simply mirrors _WORLD).
+    inner = _INNER_DP_WORLD
+    if inner is not None and inner is not _WORLD:
+        inner.destroy()
+    _INNER_DP_WORLD = None
     if torch.distributed.is_initialized():
         torch.distributed.destroy_process_group()
 

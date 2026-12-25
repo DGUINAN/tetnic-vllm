@@ -226,6 +226,19 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
         return None
 
     @staticmethod
+    def _get_access_key_id(
+        request: ChatCompletionRequest | CompletionRequest | ResponsesRequest,
+    ) -> str | None:
+        # Owning access-key id comes only from vllm_xargs (set by the
+        # authenticated front), never inferred from cache_salt or headers.
+        # Absent => request never parks.
+        if request.vllm_xargs:
+            access_key_id = request.vllm_xargs.get("access_key_id")
+            if isinstance(access_key_id, str) and access_key_id:
+                return access_key_id
+        return None
+
+    @staticmethod
     def _get_priority(
         request: (
             ChatCompletionRequest

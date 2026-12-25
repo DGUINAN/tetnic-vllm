@@ -14,7 +14,9 @@ from typing import TYPE_CHECKING
 
 from vllm.platforms import current_platform
 
-if TYPE_CHECKING or current_platform.is_cuda():
+from vllm.config.vllm import qwen3_5_uses_nvidia_impl
+
+if TYPE_CHECKING or qwen3_5_uses_nvidia_impl():
     from .nvidia.model import (
         Qwen3_5ForCausalLM,
         Qwen3_5ForCausalLMBase,

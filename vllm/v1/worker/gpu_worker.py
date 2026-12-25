@@ -280,6 +280,7 @@ class Worker(WorkerBase):
         self._sleep_mode_backend: SleepModeBackend | None = None
 
         # Set on the worker that times engine iterations.
+        # tetnic: keep our iteration-timer feature (229fc4d222 #61690)
         self.iteration_timer = make_iteration_timer(vllm_config, rank)
         self.model_share_engine: ModelShareEngine | None = None
 
@@ -812,6 +813,31 @@ class Worker(WorkerBase):
         may borrow its memory; see `EngineCore._set_kv_cache_reclaimable`."""
         self._kv_cache_reclaimable = reclaimable
 
+    def _prefill_graph_reserve(self, activation_peak: int) -> int:
+        """Graph pool bytes to keep out of the KV budget without the estimator.
+
+        Graph pools are allocated at capture, after the KV cache. Decode-width
+        pools are small, but capturing prefill sizes (piecewise) needs about a
+        prefill forward's activations; reserve them first so the KV cache only
+        takes what is left. Sized from the measured LM profile peak, not a
+        static constant.
+        """
+        compilation = self.vllm_config.compilation_config
+        if compilation.cudagraph_mode == CUDAGraphMode.NONE:
+            return 0
+        spec = self.vllm_config.speculative_config
+        decode_width = self.vllm_config.scheduler_config.max_num_seqs * (
+            1 + (spec.num_speculative_tokens if spec is not None else 0)
+        )
+        if max(compilation.cudagraph_capture_sizes or [0]) <= decode_width:
+            return 0
+        logger.info(
+            "Reserving %.2f GiB (profiled LM activation peak) for prefill-size "
+            "CUDA graph pools before sizing the KV cache.",
+            activation_peak / 2**30,
+        )
+        return max(0, activation_peak)
+
     def _reserve_dbo_workspaces(self) -> None:
         # DBO runs the target model on lane 0. The DSpark draft runs outside
         # the microbatch runner, so its lane only needs microbatch 0.
@@ -895,6 +921,24 @@ class Worker(WorkerBase):
         )
         if may_capture_graphs and envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS:
             cudagraph_memory_estimate = self.model_runner.profile_cudagraph_memory()
+        elif may_capture_graphs and envs.VLLM_PREFILL_GRAPH_RESERVE:
+            # Profile-driven graph-pool reserve for the estimator-off path,
+            # gated behind VLLM_PREFILL_GRAPH_RESERVE (default off): graph
+            # pools are allocated at capture, after the KV cache, so an
+            # unreserved prefill-size capture eats the pool this profile
+            # just sized. Size it from the measured LM profile peak
+            # (recorded by profile_run), falling back to the
+            # whole-profile peak increase if the runner did not record one.
+            # From: 1Cat vllm/v1/worker/gpu_worker.py  #1544
+            # (eb8448193a), kernel-agnostic piece.
+            language_peak_increase = getattr(
+                self.model_runner, "language_profile_peak_increase", None
+            )
+            if language_peak_increase is None:
+                language_peak_increase = profile_result.torch_peak_increase
+            cudagraph_memory_estimate = self._prefill_graph_reserve(
+                language_peak_increase
+            )
 
         init_free_memory = self.init_snapshot.free_memory
         free_gpu_memory = profile_result.after_profile.free_memory
@@ -1170,7 +1214,33 @@ class Worker(WorkerBase):
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Warmup forwards record expert load like real ones.
         with self.model_runner.eplb.suppress():
-            return self._compile_or_warm_up_model()
+            times = self._compile_or_warm_up_model()
+        self._release_compile_artifact_records()
+        return times
+
+    @staticmethod
+    def _release_compile_artifact_records() -> int:
+        """Drop torch's in-memory copies of loaded compile artifacts.
+
+        Torch records every loaded FX-graph artifact (pickled bytes) for
+        ``torch.compiler.save_cache_artifacts``, which vLLM never calls (vLLM
+        keeps its own compile cache), so after warmup the records only hold
+        host memory (~100 MiB per worker measured on 1Cat's Flash-Next).
+        """
+        try:
+            from torch.compiler._cache import CacheArtifactManager
+        except ImportError:
+            return 0
+        released = sum(
+            len(getattr(artifact, "content", b"") or b"")
+            for artifact in getattr(CacheArtifactManager, "_seen_artifacts", [])
+        )
+        CacheArtifactManager.clear()
+        if released:
+            logger.info(
+                "Released %.1f MiB of recorded compile artifacts.", released / 2**20
+            )
+        return released
 
     def _compile_or_warm_up_model(self) -> CompilationTimes:
         if self.cache_config.enable_extensible_kv_cache:
@@ -1260,6 +1330,10 @@ class Worker(WorkerBase):
                 self._get_cudagraph_capture_context(),
             ):
                 cuda_graph_memory_bytes = self.model_runner.capture_model()
+        elif getattr(getattr(self.model_runner, "speculator", None), "captures_without_target", False):
+            # tetnic 2026-12-13: an eager target with graphs of its own; its drafter still captures.
+            with self._get_cudagraph_capture_context():
+                cuda_graph_memory_bytes = self.model_runner.capture_speculator_only()
 
         # Compare actual vs estimated CUDA graph memory (if we did profiling)
         if (
@@ -1356,6 +1430,10 @@ class Worker(WorkerBase):
                 self.model_runner._dummy_sampler_run(hidden_states=sample_hidden_states)
             del sample_hidden_states
 
+        free, total = torch.cuda.mem_get_info()
+        logger.info("MEM after warmup: allocated=%.2f reserved=%.2f peak allocated=%.2f card used=%.2f of %.2f GiB",
+                    *(x / 2**30 for x in (torch.cuda.memory_allocated(), torch.cuda.memory_reserved(),
+                                          torch.cuda.max_memory_allocated(), total - free, total)))
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(
@@ -1447,6 +1525,23 @@ class Worker(WorkerBase):
 
     def reset_encoder_cache(self) -> None:
         self.model_runner.reset_encoder_cache()
+
+    def tetnic_read_blocks(self, block_ids: list[int]) -> dict:
+        return self.model_runner.tetnic_read_blocks(block_ids)
+
+    def tetnic_write_blocks(self, block_ids: list[int], layers: list, payload: bytes) -> int:
+        return self.model_runner.tetnic_write_blocks(block_ids, layers, payload)
+
+    def tetnic_kv_caps(self) -> dict:
+        """Which token-block calls this worker's model runner has (the v1 runner only has the page calls)."""
+        return {"legacy": hasattr(self.model_runner, "tetnic_read_blocks"),
+                "pages": hasattr(self.model_runner, "tetnic_read_pages")}
+
+    def tetnic_read_pages(self, group_blocks: list[list[int]]) -> dict:
+        return self.model_runner.tetnic_read_pages(group_blocks)
+
+    def tetnic_write_pages(self, group_blocks: list[list[int]], signature: str, payload: bytes) -> int:
+        return self.model_runner.tetnic_write_pages(group_blocks, signature, payload)
 
     def get_model(self) -> nn.Module:
         return self.model_runner.get_model()

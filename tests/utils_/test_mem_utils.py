@@ -275,3 +275,30 @@ def test_device_memory_info_integrated_gpu_accounting(is_wsl: bool):
 
         mock_platform.is_integrated_gpu.return_value = False
         assert device_memory_info("cuda:0") == (mock_cuda_free, mock_cuda_total)
+
+
+def test_memory_profiling_does_not_credit_negative_non_torch_growth():
+    """1Cat #1526 (7b49a69a9a): a negative non-Torch profiling delta must not
+    expand the KV reservation.
+
+    Only the non_torch_increase assertion is ported from 1Cat's test: this fork
+    computes non_kv_cache_memory from mem_get_info() free-memory deltas (see the
+    comment above it in memory_profiling), not from the modeled
+    weights+torch_peak+non_torch sum 1Cat's version asserts, so that second
+    assertion does not describe our code. Verified against the fix: with the
+    clamp, a negative delta yields increase 0 instead of a negative credit.
+    """
+    unit = 1024**2
+    for delta_mib in (-2560, 0, 1280):
+        baseline = MemorySnapshot(device="cpu", auto_measure=False)
+        baseline.non_torch_memory = 3072 * unit
+        with (
+            patch("torch.accelerator.empty_cache"),
+            patch("torch.accelerator.reset_peak_memory_stats"),
+            patch.object(MemorySnapshot, "measure"),
+            memory_profiling(baseline, weights_memory=8192 * unit) as result,
+        ):
+            result.after_profile.non_torch_memory = (3072 + delta_mib) * unit
+            result.after_profile.torch_peak = 2048 * unit
+
+        assert result.non_torch_increase == max(0, delta_mib) * unit

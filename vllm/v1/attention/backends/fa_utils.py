@@ -22,11 +22,25 @@ _ROCM_FLASH_ATTN_AVAILABLE = False
 
 if current_platform.is_cuda():
     from vllm._custom_ops import reshape_and_cache_flash
-    from vllm.vllm_flash_attn import (  # type: ignore[attr-defined]
-        compile_flash_attn_varlen_func_from_specs,
-        flash_attn_varlen_func,
-        get_scheduler_metadata,
-    )
+
+    try:
+        from vllm.vllm_flash_attn import (  # type: ignore[attr-defined]
+            compile_flash_attn_varlen_func_from_specs,
+            flash_attn_varlen_func,
+            get_scheduler_metadata,
+        )
+    except ImportError:
+        # SM70: FA2/FA3 optional. ViT/mm_encoder inspect must not die.
+        compile_flash_attn_varlen_func_from_specs = None  # type: ignore[assignment]
+
+        def flash_attn_varlen_func(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
+            raise ImportError(
+                "flash_attn_varlen_func needs _vllm_fa2_C or _vllm_fa3_C. "
+                "Use --attention-backend FLASH_ATTN_V100 on SM70."
+            )
+
+        def get_scheduler_metadata(*args: Any, **kwargs: Any) -> None:  # type: ignore[misc]
+            return None
 
 elif current_platform.is_xpu():
     from vllm import _custom_ops as ops

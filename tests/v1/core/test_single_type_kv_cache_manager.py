@@ -23,10 +23,10 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
-    RSWAManager,
     SlidingWindowManager,
     SparseSlidingWindowManager,
 )
+from vllm.tetnic.managers import RSWAManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     MambaSpec,
@@ -289,7 +289,11 @@ def test_mamba_checkpoint_hash_maps_only_to_checkpoint_block(
 
     first_ckpt = step(0, first_chunk_blocks * block_size)
     if first_ckpt is not None:
-        pool.free_blocks([first_ckpt[1]])
+        # test-only divergence (tetnic): drain first, exactly as the scheduler
+        # does — freeing the handed-off block without draining the pending dict
+        # makes new_step_starts() below release it a second time.
+        taken = manager.take_pending_prefill_checkpoints()
+        pool.free_blocks([blk for _, blk in taken.values()])
     speculative_blocks = manager.req_to_blocks["r"][-num_speculative_blocks:]
     manager.new_step_starts()
     ckpt = step(first_chunk_blocks * block_size, prompt_tokens)
@@ -855,10 +859,10 @@ def test_chunked_local_attention_possible_cached_prefix():
 
     def run_one_case(block_is_cached, tail_token, expect_length):
         block_hash_list = [
-            BlockHash(str(i).encode()) for i in range(len(block_is_cached))
+            BlockHash(f"{i:04d}".encode()) for i in range(len(block_is_cached))
         ]
 
-        block_pool.cached_block_hash_to_block._cache.clear()
+        block_pool.cached_block_hash_to_block.clear()
 
         # Mock the block pool with the cached blocks
         for i, (block_hash, is_cached) in enumerate(
@@ -925,10 +929,10 @@ def test_sliding_window_possible_cached_prefix():
 
     def run_one_case(block_is_cached, expect_length):
         block_hash_list = [
-            BlockHash(str(i).encode()) for i in range(len(block_is_cached))
+            BlockHash(f"{i:04d}".encode()) for i in range(len(block_is_cached))
         ]
 
-        block_pool.cached_block_hash_to_block._cache.clear()
+        block_pool.cached_block_hash_to_block.clear()
 
         # Mock the block pool with the cached blocks
         for i, (block_hash, is_cached) in enumerate(
@@ -1032,10 +1036,14 @@ def test_chunked_local_attention_remove_skipped_blocks():
     null_block_id = block_pool.null_block.block_id
 
     def id_to_block_table(ids) -> list[KVCacheBlock]:
-        return [
-            KVCacheBlock(id_) if id_ != null_block_id else block_pool.null_block
+        # Own the blocks like an allocation: the packed pool rejects freeing
+        # an id that is still on the free list.
+        table = [
+            block_pool.blocks[id_] if id_ != null_block_id else block_pool.null_block
             for id_ in ids
         ]
+        block_pool.touch([b for b in table if not b.is_null])
+        return table
 
     def assert_block_id(block_table: list[KVCacheBlock], ids: list[int]):
         for block, id_ in zip(block_table, ids):
@@ -1090,10 +1098,14 @@ def test_sliding_window_remove_skipped_blocks():
     null_block_id = block_pool.null_block.block_id
 
     def id_to_block_table(ids) -> list[KVCacheBlock]:
-        return [
-            KVCacheBlock(id_) if id_ != null_block_id else block_pool.null_block
+        # Own the blocks like an allocation: the packed pool rejects freeing
+        # an id that is still on the free list.
+        table = [
+            block_pool.blocks[id_] if id_ != null_block_id else block_pool.null_block
             for id_ in ids
         ]
+        block_pool.touch([b for b in table if not b.is_null])
+        return table
 
     def assert_block_id(block_table: list[KVCacheBlock], ids: list[int]):
         for block, id_ in zip(block_table, ids):
@@ -1170,9 +1182,10 @@ def test_rswa_remove_skipped_blocks_gap_range():
     null_block_id = block_pool.null_block.block_id
     original_block_ids = list(range(1000, 1010))
     block_table = [
-        KVCacheBlock(id_) if id_ != null_block_id else block_pool.null_block
+        block_pool.blocks[id_] if id_ != null_block_id else block_pool.null_block
         for id_ in original_block_ids
     ]
+    block_pool.touch([b for b in block_table if not b.is_null])
     manager.req_to_blocks["test"] = block_table
 
     prefix_len = 16
@@ -1349,6 +1362,83 @@ def test_predictor_matches_allocator_blocks_calculation_with_admission_cap():
             f"but allocator pulled {len(new_blocks)}"
         )
         total_computed = num_tokens
+
+
+def test_mamba_preempt_resume_state_hashes_the_stop_state():
+    """S5d: a request preempted mid-prefill at a page boundary B resumes from
+    the state block ending at B. Sparse retention may have left it unhashed;
+    preempt_resume_state hashes it under the request's key at B. Unaligned
+    stops and decoding requests (spec tokens can be rejected) get none."""
+    from tests.v1.core.utils import create_requests
+
+    block_size = 4
+    # #61452: mamba_cache_mode is POLICY (manager params), not a spec field.
+    spec = MambaManager.layer_config(
+        MambaSpec(
+            block_size=block_size,
+            shapes=((1, 1),),
+            dtypes=(torch.float32,),
+        ),
+        enable_prefix_caching=True,  # 12-09 merge: upstream dropped mamba_cache_mode as a manager param; 'align' = prefix caching on.
+    )
+    pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=block_size)
+    manager = MambaManager(
+        new_kv_cache_group(["layer"], spec),
+        block_pool=pool,
+        enable_caching=True,
+        kv_cache_group_id=0,
+        scheduler_block_size=block_size,
+    )
+    (request,) = create_requests(1, num_tokens=4 * block_size, block_size=block_size)
+    states = pool.get_new_blocks(2)
+    manager.req_to_blocks[request.request_id] = [pool.null_block, *states]
+    request.num_computed_tokens = 3 * block_size
+
+    group_id, block, boundary = manager.preempt_resume_state(request)
+    assert (group_id, block, boundary) == (0, states[1], 3 * block_size)
+    assert block.block_hash == make_block_hash_with_group_id(request.block_hashes[2], 0)
+    assert block.block_hash_num_tokens == 3 * block_size
+    assert block.block_hash in manager.cached_blocks_this_step
+    # Already hashed: returned as is.
+    assert manager.preempt_resume_state(request) == (0, states[1], 3 * block_size)
+
+    request.num_computed_tokens = 3 * block_size - 1
+    assert manager.preempt_resume_state(request) is None
+    request.num_computed_tokens = 4 * block_size + 1
+    assert manager.preempt_resume_state(request) is None
+
+
+def test_pop_blocks_for_free_trims_null_head():
+    block_size = 2
+    spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.float32,
+    )
+    block_pool = BlockPool(
+        num_gpu_blocks=10, enable_caching=True, hash_block_size=block_size
+    )
+    manager = get_sliding_window_manager(
+        SlidingWindowManager.layer_config(spec, sliding_window=4), block_pool
+    )
+    null = block_pool.null_block
+    real = block_pool.get_new_blocks(2)
+    manager.req_to_blocks["swa"] = [null] * 3 + real
+    manager.req_to_blocks["dense"] = dense = block_pool.get_new_blocks(2)
+
+    assert manager.pop_blocks_for_free("swa") == real
+    assert manager.pop_blocks_for_free("dense") is dense  # no null head, no copy
+    assert "swa" not in manager.req_to_blocks
+    assert all(b.ref_cnt == 1 for b in real + dense)
+
+    # The null block is never pooled, so touch / free_blocks leave it alone.
+    null_ref_cnt = null.ref_cnt
+    num_free_blocks = block_pool.get_num_free_blocks()
+    block_pool.touch([null])
+    block_pool.free_blocks([null])
+    assert null.ref_cnt == null_ref_cnt
+    assert block_pool.get_num_free_blocks() == num_free_blocks
 
 
 def test_null_block_is_never_pooled():

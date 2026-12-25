@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from functools import cache
 from typing import TYPE_CHECKING
 
 import torch
@@ -2724,6 +2725,11 @@ def reshape_and_cache(
     )
 
 
+
+@cache
+def _sm70_cache_op_device(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.get_device_capability(device) == (7, 0)
+
 def reshape_and_cache_flash(
     key: torch.Tensor,
     value: torch.Tensor,
@@ -2734,6 +2740,20 @@ def reshape_and_cache_flash(
     k_scale: torch.Tensor,
     v_scale: torch.Tensor,
 ) -> None:
+    if (
+        key.dtype == torch.bfloat16
+        and kv_cache_dtype.startswith("fp8")
+        and _sm70_cache_op_device(key.device)
+    ):
+        # tetnic 2026-10-31: on SM70 the 1Cat-built _C writes NOTHING for bf16
+        # K/V into an fp8 cache (no error; fp16 is exact). Fail loudly instead
+        # of attending over an unwritten cache. tests/v1/attention/
+        # test_sm70_cache_op_guard.py, progress-reports/TEST-CHANGES.md.
+        raise NotImplementedError(
+            "reshape_and_cache_flash: bf16 K/V into an fp8 KV cache is not "
+            "supported on SM70 (the cache op would silently write nothing); "
+            "run the model in float16"
+        )
     torch.ops._C_cache_ops.reshape_and_cache_flash(
         key,
         value,

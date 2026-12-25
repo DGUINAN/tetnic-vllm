@@ -957,6 +957,31 @@ def safe_apply_chat_template(
             **resolved_kwargs,
         )
     except Exception as e:
+        # Templates that refuse a non-leading second system message (e.g.
+        # Qwen) used to 400 here; fold the later system messages into the
+        # first (blank line between, order kept) and retry once, unless
+        # VLLM_MERGE_SYSTEM_MESSAGES disables it. Requests that rendered
+        # on the first pass (i.e. every single-system conversation) never
+        # reach this path and stay bit-identical.
+        if (
+            envs.VLLM_MERGE_SYSTEM_MESSAGES
+            and sum(1 for m in conversation if m["role"] == "system") > 1
+        ):
+            merged_conv = _consolidate_system_messages(conversation)
+            if merged_conv is not conversation:
+                try:
+                    plain = tokenizer.apply_chat_template(
+                        conversation=merged_conv,  # type: ignore[arg-type]
+                        tools=tools,  # type: ignore[arg-type]
+                        chat_template=chat_template,
+                        tokenize=tokenize,
+                        **resolved_kwargs,
+                    )
+                    return plain
+                except Exception:
+                    # Merged form still rejected: surface the original
+                    # reason below.
+                    pass
         # Chat templates reject invalid user input (e.g. an unsupported
         # `reasoning_effort` value) by raising from within the template.
         # Surface those as a 400 Bad Request carrying the template's own

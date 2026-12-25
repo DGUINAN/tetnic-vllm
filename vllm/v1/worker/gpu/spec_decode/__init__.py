@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import inspect
+import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
 
@@ -30,6 +31,14 @@ def init_speculator(
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
     speculator_config = speculative_config.speculator_config
+    if os.environ.get("VLLM_STRATA_MTP") == "1" and speculative_config.use_ngram():
+        # tetnic: Flash-Next on the Strata kernels drafts with its own MTP
+        # layer (the model owns the drafter).
+        from vllm.v1.worker.gpu.spec_decode.strata_mtp.speculator import (
+            StrataMTPSpeculator,
+        )
+
+        return StrataMTPSpeculator(vllm_config, device)
     qualname = speculator_config.speculator_class
     if qualname is None:
         raise NotImplementedError(f"{speculative_config.method} is not supported yet.")
@@ -42,6 +51,12 @@ def init_speculator(
             f"must be a subclass of {BaseSpeculator.__module__}."
             f"{BaseSpeculator.__qualname__}."
         )
+    if os.environ.get("VLLM_STRATA_GGUF") and speculative_config.method == "dflash":
+        # tetnic 2026-12-13: Qwen4 on the V100 GGUF expert-streaming path keeps each verify window open until it is
+        # committed; the drafter's own speculator (DFlash2 here) runs after that commit.
+        from vllm.v1.worker.gpu.spec_decode.strata_mtp.dflash import with_strata_commit
+
+        speculator_cls = with_strata_commit(speculator_cls)
     # BaseSpeculator doesn't define the constructor signature.
     factory = cast(Callable[..., "BaseSpeculator"], speculator_cls)
     if "req_states" in inspect.signature(factory).parameters:

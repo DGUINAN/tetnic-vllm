@@ -75,6 +75,35 @@ def test_largest_kernel_block_within_divisor_of(supported_sizes, divisor_of, exp
     assert got == expected
 
 
+@pytest.mark.parametrize(
+    "multiple_of,expected",
+    [
+        (None, 800),
+        # Marvin: Qwen3.8 hybrid block 3200, DFlash2 draft page fits 800 tokens,
+        # --prefix-match-unit 64. 800 is not a multiple of 64; 640 is.
+        (64, 640),
+        # nothing dividing 3200 is a multiple of 3: keep the largest divisor
+        (3, 800),
+    ],
+)
+def test_largest_kernel_block_within_multiple_of(multiple_of, expected):
+    class Backend:
+        @staticmethod
+        def get_supported_kernel_block_sizes(kv_cache_spec=None):
+            return [MultipleOf(16)]
+
+    per_token = 1024
+    got = _largest_kernel_block_within(
+        Backend,
+        per_token,
+        per_token * 800,
+        3200,
+        divisor_of=3200,
+        multiple_of=multiple_of,
+    )
+    assert got == expected
+
+
 @pytest.mark.parametrize("primary_block_size", [1648, 1536])
 @pytest.mark.parametrize("skip_page_size_padded", [None, 16384])
 def test_sliding_window_spec_unifies_without_padding(

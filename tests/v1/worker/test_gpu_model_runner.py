@@ -416,6 +416,57 @@ def test_packed_hybrid_block_size_hook_sets_the_block_size(
     if enable_prefix_caching:
         assert cache_config.mamba_block_size == packed_block_size
 
+@pytest.mark.parametrize("windowed", [False, True])
+def test_windowed_drafter_page_does_not_set_the_hybrid_block(windowed):
+    """Marvin (Qwen3.8 + DFlash2, 2026-12-15): the drafter's page per token is a
+    little larger than the target's but not a multiple of it. The lcm of the two
+    made the attention block 34x the page. A sliding-window drafter fits its
+    pages inside the hybrid page on its own, so the block is sized for the
+    target alone; a full-attention drafter still takes the lcm."""
+    from tests.v1.attention.utils import create_vllm_config
+
+    probe = create_vllm_config(model_name="Qwen/Qwen3.5-0.8B")
+    target_kv = probe.model_config.get_num_kv_heads(
+        probe.parallel_config
+    ) * probe.model_config.get_head_size()
+
+    def aligned(draft_heads, windowed):
+        vllm_config = create_vllm_config(model_name="Qwen/Qwen3.5-0.8B")
+        # the same speculative setup either way: the Mamba state grows with it
+        vllm_config.speculative_config = SimpleNamespace(
+            draft_model_config=SimpleNamespace(
+                use_mla=False,
+                get_num_kv_heads=lambda parallel_config: draft_heads,
+                get_head_size=lambda: 128,
+                hf_text_config=SimpleNamespace(
+                    sliding_window=2048 if windowed else None,
+                    layer_types=(
+                        ["sliding_attention"] if windowed else ["full_attention"]
+                    ),
+                ),
+            ),
+            draft_parallel_config=None,
+            num_speculative_tokens=3,
+        )
+        Platform._align_hybrid_block_size(
+            vllm_config, _mock_backend([MultipleOf(16)])
+        )
+        return vllm_config.cache_config
+
+    # a drafter page no larger than the target's never changes the block
+    target_sized = aligned(max(1, target_kv // 128 // 2), windowed=False)
+    # 1.25x the target's KV per token: larger, and not a multiple
+    with_draft = aligned(target_kv * 5 // 4 // 128, windowed)
+
+    # The page in bytes stays the Mamba page; the lcm shrinks the block in
+    # tokens, so every target attention page holds fewer tokens (5x here, 34x
+    # on Marvin) for the same bytes.
+    assert with_draft.mamba_page_size_padded == target_sized.mamba_page_size_padded
+    if windowed:
+        assert with_draft.block_size == target_sized.block_size
+    else:
+        assert with_draft.block_size < target_sized.block_size
+
 
 def test_xpu_gdn_rounding_rejected_by_a_sibling_backend_raises(monkeypatch):
     # XPU's GDN rounding runs after super()'s check, so it must check again.

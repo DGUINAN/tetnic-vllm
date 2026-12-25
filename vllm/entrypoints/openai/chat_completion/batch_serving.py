@@ -186,6 +186,7 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                 else await self._get_trace_headers(raw_request.headers)
             )
             session_id = self._get_session_id(single_request, raw_request)
+            access_key_id = self._get_access_key_id(single_request)
             chat_template_kwargs = self.online_renderer.effective_chat_template_kwargs(
                 single_request
             )
@@ -204,6 +205,7 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                     priority=request.priority,
                     data_parallel_rank=data_parallel_rank,
                     session_id=session_id,
+                    access_key_id=access_key_id,
                     **self._engine_reasoning_kwargs(
                         single_request,
                         parser,

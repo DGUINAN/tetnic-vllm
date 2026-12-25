@@ -155,6 +155,7 @@ class ActiveKVConnector(KVConnector):
         self._output_copy_stream = output_copy_stream
         self._kv_checksums: KVChecksumCopy | None = None
         self._disabled = False
+        self._preemptions_handled: "SchedulerOutput | None" = None
         # Either to send them (delivery), or to load into them once freed.
         self.requires_step_completion = (
             self.kv_connector.requires_kv_delivery
@@ -198,8 +199,12 @@ class ActiveKVConnector(KVConnector):
         self._next_poll_time = 0.0
 
     def handle_preemptions(self, scheduler_output: "SchedulerOutput") -> None:
-        if self._disabled:
+        """Before this step touches any block (new-block zeroing, CoW copies,
+        the forward): a preempted request's blocks may already belong to
+        another request. Same place as the V1 runner."""
+        if self._disabled or self._preemptions_handled is scheduler_output:
             return
+        self._preemptions_handled = scheduler_output
 
         kv_connector_metadata = scheduler_output.kv_connector_metadata
         assert kv_connector_metadata is not None
@@ -217,6 +222,9 @@ class ActiveKVConnector(KVConnector):
         self._has_pending_transfers = scheduler_output.has_pending_kv_transfers
         self._model_thread = threading.get_ident()
         self._last_step_time = time.monotonic()
+        # The runner already called this at step start; idempotent, so this
+        # only matters for callers that go straight to pre_forward.
+        self.handle_preemptions(scheduler_output)
         kv_connector_metadata = scheduler_output.kv_connector_metadata
         assert kv_connector_metadata is not None
         self.kv_connector.bind_connector_metadata(kv_connector_metadata)

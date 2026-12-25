@@ -149,7 +149,7 @@ AITER_PTPC_KERNELS = (
 DEVICE_TYPE = current_platform.device_type
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class QTensorConfig:
     name: str
     weight: QuarkQTensorHint
@@ -2189,7 +2189,7 @@ def test_quark_fp8_parity(dist_init, workspace_init):
         assert torch.equal(fp8_state_dict[key], quark_state_dict[key])
 
 
-@dataclass(slots=True)
+@dataclass
 class AccuracyTestConfig:
     model_name: str
     excepted_value: float

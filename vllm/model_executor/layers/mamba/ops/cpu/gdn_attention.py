@@ -573,7 +573,11 @@ def _spec_forward(
             num_accepted_tokens=num_accepted[:num_spec_decodes].to("cpu", torch.int32),
         ).view_as(mixed_qkv_spec)
     else:
-        w = _unpacked_conv_weight(layer).unsqueeze(1)
+        # f32 conv: on CPUs without AMX/ARM-bf16 a bf16 depthwise F.conv1d hits
+        # oneDNN reference code (~46 ms per call at dim 8192 on Zen3, i.e. ~1 s
+        # per verify step over 24 GDN layers); f32 is ~0.2 ms and more accurate.
+        w = _unpacked_conv_weight(layer).unsqueeze(1).float()
+        bias_f32 = bias.float() if bias is not None else None
         col0 = spec_state_indices[:num_spec_decodes, 0]
         num_acc_cpu = num_accepted[:num_spec_decodes]
         conv_out = torch.empty_like(mixed_qkv_spec)
@@ -588,12 +592,13 @@ def _spec_forward(
             x_seq = mixed_qkv_spec[start : start + q_i].transpose(0, 1).to(B.dtype)
             prior = B[:, offset : offset + (width - 1)]
             conv_in = torch.cat([prior, x_seq], dim=-1).unsqueeze(0)
-            out = F.conv1d(conv_in, w, bias, groups=dim)[0]  # (dim, q_i)
+            out = F.conv1d(conv_in.float(), w, bias_f32, groups=dim)[0]  # (dim, q_i)
             if silu:
                 out = F.silu(out)
             conv_out[start : start + q_i] = out.transpose(0, 1).to(conv_out.dtype)
             # Same layout as causal_conv1d_update: the next step reads its
-            # history at column ``num_accepted - 1``.
+            # history at column ``num_accepted - 1``. (Equal to tetnic's nuc
+            # fix for short q_i; upstream f3871c3cbf.)
             B[:, : width - 2 + q_i] = conv_in[0, :, 1:]
 
     # ---- 2. Recurrent (multi-slot SSM state) ----

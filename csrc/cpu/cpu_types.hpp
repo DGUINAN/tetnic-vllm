@@ -4,7 +4,7 @@
 #ifndef CPU_TYPES_HPP
 #define CPU_TYPES_HPP
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) && defined(__AVX2__)
   // x86 implementation
   #include "cpu_types_x86.hpp"
 #elif defined(__powerpc__)
@@ -25,6 +25,11 @@
 #elif defined(__riscv_v)
   // riscv implementation
   #include "cpu_types_riscv.hpp"
+#elif defined(__x86_64__)
+  // tetnic 2026-11-11: x86 without AVX2 (AVX-only Sandy Bridge CI hosts):
+  // portable scalar vec_op, correct but slower. Two-AVX-op emulation is the
+  // faster follow-up if a CI model needs the speed.
+  #include "cpu_types_scalar.hpp"
 #else
   #warning "unsupported vLLM cpu implementation, vLLM will compile with scalar"
   #include "cpu_types_scalar.hpp"

@@ -11,6 +11,29 @@
 #include "torch_utils.h"
 #include "moe_wna16_utils.h"
 
+// Pascal has no 16-bit atomicAdd (half: sm_70, bf16: sm_80): CAS the 32-bit word.
+template <typename Dtype, typename T>
+__device__ __forceinline__ void atomic_add_16(T* addr, T val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+  auto ip = reinterpret_cast<uintptr_t>(addr);
+  unsigned int* word = reinterpret_cast<unsigned int*>(ip & ~uintptr_t(3));
+  const unsigned int shift = (ip & 2) ? 16u : 0u;
+  unsigned int old = *word, assumed;
+  do {
+    assumed = old;
+    unsigned short cur = static_cast<unsigned short>(assumed >> shift);
+    T cur_v = *reinterpret_cast<T*>(&cur);
+    T sum = Dtype::float2num(Dtype::num2float(cur_v) + Dtype::num2float(val));
+    unsigned short bits = *reinterpret_cast<unsigned short*>(&sum);
+    unsigned int updated = (assumed & ~(0xffffu << shift)) |
+                           (static_cast<unsigned int>(bits) << shift);
+    old = atomicCAS(word, assumed, updated);
+  } while (old != assumed);
+#else
+  atomicAdd(addr, val);
+#endif
+}
+
 #define DIVIDE(x, size) (((x) + (size) - 1) / (size))
 
 template <typename scalar_t, int bit, int GROUPS>
@@ -216,8 +239,8 @@ __global__ void moe_wna16_gemm_kernel(
       if (mul_topk_weight) {
         res[m] *= topk_weights[token_index];
       }
-      atomicAdd(&output[token_index * size_n + offset_n],
-                Dtype::float2num(res[m]));
+      atomic_add_16<Dtype>(&output[token_index * size_n + offset_n],
+                           Dtype::float2num(res[m]));
     }
 
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800

@@ -12,10 +12,13 @@ kernel, the RHT transform, and the public `reshape_and_cache_int4` /
 
 from __future__ import annotations
 
-from typing import Any
+import functools
+import os
+from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import largest_power_of_2_divisor
@@ -33,9 +36,13 @@ from vllm.v1.attention.ops.triton_attention_helpers import (
 )
 from vllm.v1.attention.ops.triton_reshape_and_cache_flash import ONE_WAVE_WRITE
 from vllm.v1.attention.ops.triton_unified_attention import (
+    MAX_3D_QUERY_LEN,
     kv_tile_alignment,
     reduce_segments,
 )
+
+if TYPE_CHECKING:
+    from vllm.v1.attention.ops.kv_zone_shadow import ZoneShadow
 
 float8_info = torch.finfo(current_platform.fp8_dtype())
 
@@ -63,6 +70,28 @@ def unpack_int4_nibbles(packed):
 # ----------------------------------------------------------------------
 # Write path: RHT + pack + per-(token, head) scale
 # ----------------------------------------------------------------------
+
+
+@triton.jit
+def _store_int8_shadow(x_even, x_odd, even_offs, odd_offs, even_mask, odd_mask,
+                       sh_ptr, shs_ptr, sh, slot, head,
+                       stride_sh_blk, stride_sh_slot, stride_sh_head,
+                       stride_shs_blk, stride_shs_slot):
+    """Symmetric INT8 per (token, head) of the rotated vector (KV zones)."""
+    amax = tl.maximum(
+        tl.max(tl.where(even_mask, tl.abs(x_even), 0.0)),
+        tl.max(tl.where(odd_mask, tl.abs(x_odd), 0.0)),
+    )
+    s8 = tl.maximum(amax / 127.0, 1e-6)
+    inv = 1.0 / s8
+    e = x_even * inv
+    o = x_odd * inv
+    e = tl.clamp(tl.where(e >= 0, e + 0.5, e - 0.5), -127.0, 127.0).to(tl.int32)
+    o = tl.clamp(tl.where(o >= 0, o + 0.5, o - 0.5), -127.0, 127.0).to(tl.int32)
+    base = sh_ptr + sh * stride_sh_blk + slot * stride_sh_slot + head * stride_sh_head
+    tl.store(base + even_offs, e.to(tl.int8), mask=even_mask)
+    tl.store(base + odd_offs, o.to(tl.int8), mask=odd_mask)
+    tl.store(shs_ptr + sh * stride_shs_blk + slot * stride_shs_slot + head, s8)
 
 
 @triton.jit
@@ -94,8 +123,22 @@ def _reshape_cache_int4_kernel(
     head_size: tl.constexpr,
     head_size_v: tl.constexpr,
     PACKED_HEAD_PADDED: tl.constexpr,
+    shadow_of_ptr=None,
+    shk_ptr=None,
+    shv_ptr=None,
+    shks_ptr=None,
+    shvs_ptr=None,
+    stride_sh_blk: tl.int64 = 0,
+    stride_sh_slot: tl.int64 = 0,
+    stride_sh_head: tl.int64 = 0,
+    stride_shs_blk: tl.int64 = 0,
+    stride_shs_slot: tl.int64 = 0,
+    ZONES: tl.constexpr = False,
 ):
-    """INT4 asymmetric quantization with zero-point steganography."""
+    """INT4 asymmetric quantization with zero-point steganography.
+
+    ZONES: if the page has an INT8 shadow (``shadow_of[blk] >= 0``), also
+    store the rotated K/V as symmetric INT8 + fp32 scale there."""
     tok = tl.program_id(0)
     head = tl.program_id(1)
 
@@ -117,6 +160,13 @@ def _reshape_cache_int4_kernel(
 
     k_even = tl.load(key_base + even_offs, mask=even_k_mask, other=0.0).to(tl.float32)
     k_odd = tl.load(key_base + odd_offs, mask=odd_k_mask, other=0.0).to(tl.float32)
+    if ZONES:
+        sh = tl.load(shadow_of_ptr + blk).to(tl.int64)
+        if sh >= 0:
+            _store_int8_shadow(k_even, k_odd, even_offs, odd_offs, even_k_mask,
+                               odd_k_mask, shk_ptr, shks_ptr, sh, slot_in_blk, head,
+                               stride_sh_blk, stride_sh_slot, stride_sh_head,
+                               stride_shs_blk, stride_shs_slot)
 
     # V is loaded before K is stored so that both loads are in flight together.
     half_v = head_size_v // 2
@@ -171,6 +221,21 @@ def _reshape_cache_int4_kernel(
         k_packed,
         mask=half_offs < half_k,
     )
+
+    half_v = head_size_v // 2
+    even_v_mask = even_offs < head_size_v
+    odd_v_mask = odd_offs < head_size_v
+    val_base = value_ptr + tok * stride_val_tok + head * stride_val_head
+
+    v_even = tl.load(val_base + even_offs, mask=even_v_mask, other=0.0).to(tl.float32)
+    v_odd = tl.load(val_base + odd_offs, mask=odd_v_mask, other=0.0).to(tl.float32)
+    if ZONES:
+        sh = tl.load(shadow_of_ptr + blk).to(tl.int64)
+        if sh >= 0:
+            _store_int8_shadow(v_even, v_odd, even_offs, odd_offs, even_v_mask,
+                               odd_v_mask, shv_ptr, shvs_ptr, sh, slot_in_blk, head,
+                               stride_sh_blk, stride_sh_slot, stride_sh_head,
+                               stride_shs_blk, stride_shs_slot)
 
     v_min = tl.minimum(
         tl.min(tl.where(even_v_mask, v_even, float("inf"))),
@@ -229,6 +294,7 @@ def _run_reshape_kernel(
     v_scale_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
     packing_factor: int,
+    zones: "ZoneShadow | None" = None,
 ) -> None:
     """Launch the packed INT4 reshape kernel."""
     num_tokens, num_kv_heads, head_size = key.shape
@@ -271,6 +337,7 @@ def _run_reshape_kernel(
         head_size_v=head_size_v,
         PACKED_HEAD_PADDED=packed_padded,
         num_warps=num_warps,
+        **(zones.kernel_args() if zones is not None else {}),
     )
 
 
@@ -353,6 +420,19 @@ def _attn_packed(
     V_ALIGN: tl.constexpr,
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
+    shadow_of_ptr=None,
+    shk_ptr=None,
+    shv_ptr=None,
+    shks_ptr=None,
+    shvs_ptr=None,
+    stride_sh_blk: tl.int64 = 0,
+    stride_sh_slot: tl.int64 = 0,
+    stride_sh_head: tl.int64 = 0,
+    stride_shs_blk: tl.int64 = 0,
+    stride_shs_slot: tl.int64 = 0,
+    zone_sink: tl.int32 = 0,
+    zone_recent: tl.int32 = 0,
+    ZONES: tl.constexpr = False,
 ):
     # Strides as visible multiples of the alignment found by kv_tile_alignment,
     # and V addressed from K, let the K/V tile loads compile to vector loads.
@@ -532,6 +612,34 @@ def _attn_packed(
         v_zp = (vs_bits & 0xF).to(tl.float32)
         v_token_head_scales = (vs_bits & -16).to(tl.float32, bitcast=True)
 
+        if ZONES:
+            # KV zones: tokens in the sink/recent window whose page has an INT8
+            # shadow read INT8 codes (zero point 0, their own scale) instead.
+            sh = tl.load(shadow_of_ptr + physical_block_idx, mask=tile_mask, other=-1)
+            in_win = (seq_offset < zone_sink) | (seq_offset >= seq_len - zone_recent)
+            sel = tile_mask & (sh >= 0) & in_win
+            sh_c = tl.where(sel, sh, 0).to(tl.int64)
+            sh_tok = sh_c * stride_sh_blk + slot_in_blk * stride_sh_slot
+            k8_off = (sh_tok + kv_head_idx * stride_sh_head)[None, :] + offs_s0[:, None]
+            k8_mask = packed_dim_mask[:, None] & sel[None, :]
+            K_s0 = tl.where(sel[None, :], tl.load(shk_ptr + k8_off, mask=k8_mask, other=0)
+                            .to(tl.float32), K_s0)
+            K_s1 = tl.where(sel[None, :], tl.load(shk_ptr + k8_off + 1, mask=k8_mask,
+                                                  other=0).to(tl.float32), K_s1)
+            v8_off = (sh_tok + kv_head_idx * stride_sh_head)[:, None] + offs_s0[None, :]
+            v8_mask = packed_dim_mask[None, :] & sel[:, None]
+            V_s0 = tl.where(sel[:, None], tl.load(shv_ptr + v8_off, mask=v8_mask, other=0)
+                            .to(tl.float32), V_s0)
+            V_s1 = tl.where(sel[:, None], tl.load(shv_ptr + v8_off + 1, mask=v8_mask,
+                                                  other=0).to(tl.float32), V_s1)
+            s_off = sh_c * stride_shs_blk + slot_in_blk * stride_shs_slot + kv_head_idx
+            k_token_head_scales = tl.where(
+                sel, tl.load(shks_ptr + s_off, mask=sel, other=0.0), k_token_head_scales)
+            v_token_head_scales = tl.where(
+                sel, tl.load(shvs_ptr + s_off, mask=sel, other=0.0), v_token_head_scales)
+            k_zp = tl.where(sel, 0.0, k_zp)
+            v_zp = tl.where(sel, 0.0, v_zp)
+
         query_abs_pos = context_len + query_pos[:, None]
         seq_mask = compute_kv_seq_mask(
             query_abs_pos,
@@ -672,6 +780,7 @@ def _launch_packed_attn(
     softmax_segm_max,
     softmax_segm_expsum,
     packing_factor: int,
+    zones=None,
 ):
     """Launch `_attn_packed` for one of the sub-byte modes.
 
@@ -703,6 +812,17 @@ def _launch_packed_attn(
     BLOCK_M = (
         16 if num_queries_per_kv <= 16 else triton.next_power_of_2(num_queries_per_kv)
     )
+    # VLLM_INT4_VERIFY_BLOCK_M (tetnic): rows per program for short multi-query
+    # (spec verify) batches. Each Q block re-reads the whole packed KV, so a
+    # block that holds the full verify window reads it once per KV head
+    # instead of ceil(q / BLOCK_Q) times. 0 = the upstream rule above.
+    verify_block_m = int(os.environ.get("VLLM_INT4_VERIFY_BLOCK_M", "0"))
+    if (
+        verify_block_m > 0
+        and 1 < max_seqlen_q <= MAX_3D_QUERY_LEN
+        and verify_block_m >= num_queries_per_kv
+    ):
+        BLOCK_M = triton.next_power_of_2(verify_block_m)
     BLOCK_Q = BLOCK_M // num_queries_per_kv
     total_num_q_blocks = q.shape[0] // BLOCK_Q + num_seqs
     sliding_window_val = 1 + window_size[0] if window_size[0] >= 0 else 0
@@ -713,16 +833,31 @@ def _launch_packed_attn(
         head_size, sliding_window_val, q.element_size(), is_prefill=False
     )
 
+    # Split-K also for short causal multi-query batches (spec-decode verify),
+    # as upstream #56148 does for the unified kernel: in 2D a verify step on a
+    # long context runs on (Q blocks x KV heads) programs only, each walking the
+    # whole context. VLLM_INT4_SPLITK_VERIFY=0 restores the 2D-only rule.
+    splitk_verify = os.environ.get("VLLM_INT4_SPLITK_VERIFY", "1") == "1"
     use_3d = not (
         seq_threshold_3D is None
         or num_par_softmax_segments is None
         or softmax_segm_output is None
         or softmax_segm_max is None
         or softmax_segm_expsum is None
-        or max_seqlen_q > 1
-        or num_seqs > seq_threshold_3D
+        or (
+            max_seqlen_q > 1
+            and (
+                not splitk_verify
+                or max_seqlen_q > MAX_3D_QUERY_LEN
+                or use_mm_prefix
+                or sliding_window_val > 0
+            )
+        )
+        or num_seqs * triton.cdiv(max_seqlen_q, BLOCK_Q) > seq_threshold_3D
         or is_batch_invariant
     )
+    if use_3d and softmax_segm_max.shape[0] < q.shape[0]:
+        use_3d = False
 
     # 3D never reads ``output_ptr`` and 2D never reads the segm tensors,
     # but Triton needs a non-null pointer everywhere; reuse ``out`` as
@@ -804,6 +939,7 @@ def _launch_packed_attn(
         USE_FP8=output_scale is not None,
         IS_3D=use_3d,
         PACKING_FACTOR=packing_factor,
+        **(zones.read_args() if zones is not None else {}),
         v_cache_delta=v_cache_delta,
         K_ALIGN=k_align,
         V_ALIGN=v_align,
@@ -846,8 +982,10 @@ def reshape_and_cache_int4(
     *,
     k_scale_cache: torch.Tensor,
     v_scale_cache: torch.Tensor,
+    zones: "ZoneShadow | None" = None,
 ) -> None:
-    """Pre-rotate (RHT), pack to INT4 and write into the paged cache."""
+    """Pre-rotate (RHT), pack to INT4 and write into the paged cache
+    (and into the page's INT8 shadow when ``zones`` is given)."""
     key = single_rht(key.float()).to(key.dtype)
     value = single_rht(value.float()).to(value.dtype)
     _run_reshape_kernel(
@@ -860,7 +998,75 @@ def reshape_and_cache_int4(
         v_scale_cache=v_scale_cache,
         slot_mapping=slot_mapping,
         packing_factor=_INT4_PACKING_FACTOR,
+        zones=zones,
     )
+
+
+# tetnic: CUDA verify/decode kernel (csrc/int4_verify_sm70). One CTA reads each
+# packed KV tile once for every query row of a (request, KV head); split-K with a
+# fixed split count per launch. VLLM_INT4_CUDA_VERIFY=1 turns it on; anything it
+# does not cover (head size != 256, > 64 rows per KV head, q > 8, sliding window,
+# softcap, sinks, alibi, qq bias, FP8 output, mm prefix) stays on Triton.
+_CUDA_VERIFY_OP = None
+logger = init_logger(__name__)
+
+
+def _cuda_verify_op():
+    global _CUDA_VERIFY_OP
+    if _CUDA_VERIFY_OP is None:
+        try:
+            import vllm._int4_verify_sm70_C as ext
+
+            _CUDA_VERIFY_OP = ext.int4_verify_attention
+        except ImportError as e:
+            logger.warning_once(f"VLLM_INT4_CUDA_VERIFY=1 but vllm._int4_verify_sm70_C "
+                                f"did not import ({e}); INT4 verify stays on Triton")
+            _CUDA_VERIFY_OP = False
+    return _CUDA_VERIFY_OP
+
+
+def _cuda_verify_ok(q, k_cache, max_seqlen_q, window_size, softcap, sinks,
+                    alibi_slopes, qq_bias, output_scale, mm_prefix_range) -> bool:
+    if os.environ.get("VLLM_INT4_CUDA_VERIFY", "0") != "1":
+        return False
+    group = q.shape[1] // k_cache.shape[2]
+    return (
+        q.dtype == torch.float16
+        and q.shape[2] == 256
+        and 0 < max_seqlen_q <= MAX_3D_QUERY_LEN
+        and max_seqlen_q * group <= 64
+        and window_size[0] < 0
+        and not softcap
+        and sinks is None
+        and alibi_slopes is None
+        and qq_bias is None
+        and output_scale is None
+        and mm_prefix_range is None
+        and bool(_cuda_verify_op())
+    )
+
+
+@functools.cache
+def _num_sms(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def _cuda_verify(q, k_cache, v_cache, out, cu_seqlens_q, seqused_k, block_table,
+                 k_scale_cache, v_scale_cache, softmax_scale) -> None:
+    num_seqs = seqused_k.shape[0]
+    num_kv_heads = k_cache.shape[2]
+    # Enough CTAs to fill the GPU at one request; the split count is a host
+    # constant per launch (CUDA-graph safe), chunk bounds come from seq_lens.
+    sms = _num_sms(q.device.index)
+    splits = int(os.environ.get("VLLM_INT4_CUDA_VERIFY_SPLITS", "0")) or max(
+        1, min(32, -(-2 * sms // (num_seqs * num_kv_heads)))
+    )
+    ws = torch.empty(num_seqs * num_kv_heads * splits * 64 * 258,
+                     dtype=torch.float32, device=q.device)
+    logger.info_once("INT4 KV: CUDA verify kernel (sm_70) in use")
+    _cuda_verify_op()(q, k_cache, v_cache, k_scale_cache, v_scale_cache,
+                      cu_seqlens_q, seqused_k, block_table, out, ws,
+                      float(softmax_scale), splits)
 
 
 def unified_attention_int4(
@@ -890,8 +1096,10 @@ def unified_attention_int4(
     softmax_segm_output: torch.Tensor | None = None,
     softmax_segm_max: torch.Tensor | None = None,
     softmax_segm_expsum: torch.Tensor | None = None,
+    zones: "ZoneShadow | None" = None,
 ) -> None:
-    """Paged attention over the INT4 packed cache, writing into *out*.
+    """Paged attention over the INT4 packed cache, writing into *out*
+    (INT8 shadow reads for the sink/recent window when ``zones`` is given).
 
     The forward RHT has norm `sqrt(b)` for `b` the largest power-of-two
     divisor of `head_size` (`b == head_size` for power-of-two sizes), so
@@ -902,6 +1110,14 @@ def unified_attention_int4(
     q = single_rht(q.float()).to(q_orig_dtype)
     rht_norm = largest_power_of_2_divisor(q.shape[2])
     softmax_scale = softmax_scale / rht_norm
+
+    if _cuda_verify_ok(q, k_cache, max_seqlen_q, window_size, softcap, sinks,
+                       alibi_slopes, qq_bias, output_scale, mm_prefix_range):
+        _cuda_verify(q, k_cache, v_cache, out, cu_seqlens_q, seqused_k,
+                     block_table, k_scale_cache, v_scale_cache, softmax_scale)
+        out_f = single_rht(out.float(), inverse=True) / rht_norm
+        out.copy_(out_f.to(q_orig_dtype))
+        return
 
     _launch_packed_attn(
         q=q,
@@ -929,6 +1145,7 @@ def unified_attention_int4(
         softmax_segm_max=softmax_segm_max,
         softmax_segm_expsum=softmax_segm_expsum,
         packing_factor=_INT4_PACKING_FACTOR,
+        zones=zones,
     )
 
     out_f = single_rht(out.float(), inverse=True) / rht_norm
@@ -1056,6 +1273,9 @@ def _triton_hadamard_transform(x: torch.Tensor) -> torch.Tensor:
 
 
 # Public API
+_HADAMARD_FP16_MIN_ROWS = int(os.environ.get("VLLM_SM70_HADAMARD_FP16_MIN_ROWS", "0"))
+
+
 def fast_hadamard_transform(x: torch.Tensor) -> torch.Tensor:
     """Unnormalized Walsh-Hadamard Transform along the last dimension.
 
@@ -1094,6 +1314,25 @@ def fast_hadamard_transform(x: torch.Tensor) -> torch.Tensor:
         and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
     ):
         return _triton_hadamard_transform(x)
+
+    # tetnic SM70: CUDA without hadacore and D above the Triton tier (V100,
+    # D=256) — one GEMM with H instead of log2(D) butterfly passes (4 ops each),
+    # which ran on every KV write, decode query and output.
+    if x.is_cuda and x.dtype in (torch.float16, torch.bfloat16, torch.float32):
+        # Prefill-sized fp16 input: H is +-1 (exact in fp16) and the tensor-core
+        # GEMM accumulates in fp32, so only the sum order changes (~4.5x faster
+        # than the fp32 SIMT GEMM). Decode sizes keep the fp32 path.
+        # VLLM_SM70_HADAMARD_FP16_MIN_ROWS: rows from which it is used, 0 = off.
+        if (
+            _HADAMARD_FP16_MIN_ROWS
+            and x.dtype == torch.float16
+            and x.numel() // d >= _HADAMARD_FP16_MIN_ROWS
+            and not torch.compiler.is_compiling()
+        ):
+            h16 = _get_hadamard_matrix(d, torch.float16, x.device)
+            return torch.matmul(x, h16)
+        h_mat = _get_hadamard_matrix(d, torch.float32, x.device)
+        return (x.float() @ h_mat).to(x.dtype)
 
     # Tier 3 — PyTorch butterfly (CPU / unsupported dtype / D < 16).
     h = 1

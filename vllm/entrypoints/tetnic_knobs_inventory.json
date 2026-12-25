@@ -1,0 +1,3193 @@
+[
+ {
+  "name": "TETNIC_ADMISSION_DEBUG",
+  "reads": [
+   {
+    "file": "vllm/v1/core/sched/scheduler.py",
+    "line": 516,
+    "function": "__init__"
+   }
+  ],
+  "default": null,
+  "comment": "Lab-only: log every preemption / admission with pool state.",
+  "owner": "core",
+  "type": "string"
+ },
+ {
+  "name": "TETNIC_EVICT_DEBUG",
+  "reads": [
+   {
+    "file": "vllm/v1/core/block_pool.py",
+    "line": 45,
+    "function": "<module>"
+   },
+   {
+    "file": "vllm/v1/core/kv_debug.py",
+    "line": 20,
+    "function": "<module>"
+   }
+  ],
+  "default": null,
+  "comment": "TETNIC_EVICT_DEBUG=1 logs every eviction of a cached block past 16k prompt tokens, with the free count and the call chain (prefix-hit loss hunts).",
+  "owner": "core",
+  "type": "string"
+ },
+ {
+  "name": "TETNIC_S5D_DEBUG",
+  "reads": [
+   {
+    "file": "vllm/v1/simple_kv_offload/manager.py",
+    "line": 90,
+    "function": "<module>"
+   }
+  ],
+  "default": "0",
+  "comment": "Lab debug (2026-10-05): S5d snapshot stage/register + resume lookup trace.",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "TETNIC_SCHED_TIMER",
+  "reads": [
+   {
+    "file": "vllm/v1/core/sched/scheduler.py",
+    "line": 517,
+    "function": "__init__"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "core",
+  "type": "string"
+ },
+ {
+  "name": "TETNIC_SCHED_TIMER_EVERY",
+  "reads": [
+   {
+    "file": "vllm/v1/core/sched/scheduler.py",
+    "line": 3932,
+    "function": "_install_sched_timer"
+   }
+  ],
+  "default": "2000",
+  "comment": "",
+  "owner": "core",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_BLOCK_POOL_CHECK",
+  "reads": [
+   {
+    "file": "vllm/v1/core/block_pool_ids.py",
+    "line": 262,
+    "function": "__init__"
+   },
+   {
+    "file": "vllm/v1/core/block_pool_ids.py",
+    "line": 297,
+    "function": "take_null"
+   },
+   {
+    "file": "vllm/v1/core/block_pool_ids.py",
+    "line": 310,
+    "function": "popleft_n"
+   },
+   {
+    "file": "vllm/v1/core/block_pool_ids.py",
+    "line": 323,
+    "function": "append_n"
+   },
+   {
+    "file": "vllm/v1/core/block_pool_ids.py",
+    "line": 335,
+    "function": "prepend_n"
+   },
+   {
+    "file": "vllm/v1/core/block_pool_ids.py",
+    "line": 346,
+    "function": "remove"
+   },
+   {
+    "file": "vllm/v1/core/block_pool_ids.py",
+    "line": 358,
+    "function": "pin"
+   },
+   {
+    "file": "vllm/v1/core/block_pool_ids.py",
+    "line": 371,
+    "function": "release"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "core",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_BLOCK_POOL_CPP",
+  "reads": [
+   {
+    "file": "vllm/v1/core/block_pool_ids.py",
+    "line": 37,
+    "function": "_ops"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "core",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_CPU_SIM_MULTI_NUMA",
+  "reads": [
+   {
+    "file": "vllm/utils/ompmultiprocessing.py",
+    "line": 37,
+    "function": "__init__"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_DECODE_STAGE_TIMER",
+  "reads": [
+   {
+    "file": "vllm/decode_stage_timer.py",
+    "line": 23,
+    "function": "enabled"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_DECODE_STAGE_TIMER_PACK",
+  "reads": [
+   {
+    "file": "vllm/decode_stage_timer.py",
+    "line": 60,
+    "function": "_pack"
+   }
+  ],
+  "default": "unknown",
+  "comment": "",
+  "owner": "any",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_DECODE_STAGE_TIMER_PATH",
+  "reads": [
+   {
+    "file": "vllm/decode_stage_timer.py",
+    "line": 53,
+    "function": "_path"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "any",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_DECODE_STAGE_TIMER_SKIP",
+  "reads": [
+   {
+    "file": "vllm/decode_stage_timer.py",
+    "line": 65,
+    "function": "_skip_steps"
+   }
+  ],
+  "default": "2",
+  "comment": "",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_DECODE_STAGE_TIMER_STEPS",
+  "reads": [
+   {
+    "file": "vllm/decode_stage_timer.py",
+    "line": 72,
+    "function": "_max_steps"
+   }
+  ],
+  "default": "16",
+  "comment": "",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_DFLASH_DDTREE_TRACE_JSONL",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 1331,
+    "function": "_ddtree_trace_event"
+   },
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 1344,
+    "function": "_ddtree_trace_enabled"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_DFLASH_DDTREE_TRACE_KV_CACHE_DIFF",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 7840,
+    "function": "_flash_v100_ddtree_small_query_prefill_dense"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 956,
+    "function": "_dflash_ddtree_triton_branch_attn_enabled"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN_STRICT",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 960,
+    "function": "_dflash_ddtree_triton_branch_attn_strict"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_DFLASH_DDTREE_WORKER_PROFILE",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 964,
+    "function": "_dflash_ddtree_worker_profile_enabled"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_DFLASH_EAGER_DRAFT",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/gpu/spec_decode/dflash/speculator.py",
+    "line": 153,
+    "function": "init_cudagraph_manager"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_DFLASH_FIRST_STEP_DUMP",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/gpu/spec_decode/dflash2/first_step_dump.py",
+    "line": 27,
+    "function": "_enabled"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_DFLASH_LATE_HEAD",
+  "reads": [
+   {
+    "file": "vllm/model_executor/models/qwen3_dflash.py",
+    "line": 428,
+    "function": "_dflash_late_alloc"
+   }
+  ],
+  "default": "auto",
+  "comment": "",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_DIST_IDENT",
+  "reads": [
+   {
+    "file": "vllm/distributed/device_communicators/cpu_communicator.py",
+    "line": 238,
+    "function": "make_group_name"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_FLASH_V100_ALLOW_TRITON_FALLBACK",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 4999,
+    "function": "__init__"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_FLASH_V100_COMPARE_BHMD_OUT_DIR",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 5043,
+    "function": "__init__"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_FLASH_V100_COMPARE_BHMD_OUT_MAX_CALLS",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 5045,
+    "function": "__init__"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_FLASH_V100_COMPARE_TRITON_OUT_DIR",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 5048,
+    "function": "__init__"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_FLASH_V100_COMPARE_TRITON_OUT_MAX_CALLS",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 5052,
+    "function": "__init__"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_FLASH_V100_COMPARE_TRITON_TENSOR_DUMP_DIR",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 5054,
+    "function": "__init__"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_FLASH_V100_COMPARE_TRITON_TENSOR_DUMP_MAX_TOKENS",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 5058,
+    "function": "__init__"
+   }
+  ],
+  "default": "64",
+  "comment": "",
+  "owner": "worker",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_FLASH_V100_DEBUG_PREFILL_COMPARE",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 8765,
+    "function": "_flash_v100_prefill_with_prefix"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_FLASH_V100_DEBUG_ROUTE_SUMMARY",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 1270,
+    "function": "_route_summary_enabled"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_FLASH_V100_DECODE_DENSE_CACHE",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 5011,
+    "function": "__init__"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_FLASH_V100_DECODE_DENSE_REFERENCE",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 5008,
+    "function": "__init__"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_FLASH_V100_DECODE_DYNAMIC_PARTITIONS",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 1024,
+    "function": "_decode_dynamic_partitions_enabled"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_FLASH_V100_DECODE_FP8_XQA_MIN_SEQ_LEN",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 1181,
+    "function": "_decode_fp8_xqa_min_seq_len"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_FLASH_V100_DECODE_USE_BHMD_OUT",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 5019,
+    "function": "__init__"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_FLASH_V100_DECODE_USE_PAGED_PREFILL",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 5017,
+    "function": "__init__"
+   }
+  ],
+  "default": null,
+  "comment": "Classified quality rule: long q=1 scalar paged decode is a Type-B reduction-order path, not a Type-A layout bug. Keep it as the production Flash decode default so an explicit FLASH_ATTN_V100 selection does not silently become Triton during CUDA graph capture.",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_FLASH_V100_DECODE_USE_SCALAR_PAGED",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 5041,
+    "function": "__init__"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_FLASH_V100_DECODE_USE_WMMA_WRAPPER",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 5022,
+    "function": "__init__"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_FLASH_V100_DECODE_USE_XQA",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 5024,
+    "function": "__init__"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_FLASH_V100_DECODE_XQA_Q4_MIN_SEQ_LEN",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 1169,
+    "function": "_decode_xqa_q4_min_seq_len"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_FLASH_V100_DFLASH_PREFIX_DUMP",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 952,
+    "function": "_dflash_prefix_dump_enabled"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_FLASH_V100_DISABLE_PAGED_PREFILL",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 4937,
+    "function": "__init__"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_FLASH_V100_DRAFT_GRAPH_DEBUG",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 944,
+    "function": "_draft_graph_debug_enabled"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_FLASH_V100_DRAFT_GRAPH_DEBUG_LIMIT",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 948,
+    "function": "_draft_graph_debug_limit"
+   }
+  ],
+  "default": "12",
+  "comment": "",
+  "owner": "worker",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_FLASH_V100_ENABLE_PAGED_PREFILL",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 4935,
+    "function": "__init__"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_FLASH_V100_FP8_PREFILL_BRIDGE",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 4946,
+    "function": "__init__"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_FLASH_V100_PREFILL_USE_PAGED_CACHE",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 4990,
+    "function": "__init__"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_FLASH_V100_PREFILL_USE_TRITON",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 4996,
+    "function": "__init__"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_FLASH_V100_ROUTE_SUMMARY",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 1269,
+    "function": "_route_summary_enabled"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_FLASH_V100_SMALLQ_DECODE_MAX_MODEL_LEN",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 4077,
+    "function": "_configured_smallq_max_model_len"
+   },
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 5005,
+    "function": "__init__"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_FLASH_V100_SMALLQ_DECODE_MAX_Q",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 4074,
+    "function": "_configured_smallq_max_query_len"
+   },
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 5002,
+    "function": "__init__"
+   }
+  ],
+  "default": "16",
+  "comment": "",
+  "owner": "worker",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_FLASH_V100_SMALLQ_DECODE_USE_XQA",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 5027,
+    "function": "__init__"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_FLASH_V100_SMALLQ_DECODE_XQA_MIN_SEQ_LEN",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 5974,
+    "function": "_smallq_decode_xqa_allowed"
+   }
+  ],
+  "default": "4096",
+  "comment": "",
+  "owner": "worker",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_FLASH_V100_TRACE_DECODE_ACTIVE",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 1348,
+    "function": "_decode_active_trace_enabled"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_FLASH_V100_XQA_G6_P1024_SAWTOOTH",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 1056,
+    "function": "_g6_aligned_page_partition_size_hint"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_FLASH_V100_XQA_MTP5_DUAL_CTA",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 1138,
+    "function": "_mtp5_xqa_dual_cta_partition_size_hint"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_FLASH_V100_XQA_MTP5_PARTITION_SIZE",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 1140,
+    "function": "_mtp5_xqa_dual_cta_partition_size_hint"
+   }
+  ],
+  "default": "1024",
+  "comment": "",
+  "owner": "worker",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_GATED_NORM_FUSED_EAGER",
+  "reads": [
+   {
+    "file": "vllm/model_executor/layers/layernorm.py",
+    "line": 356,
+    "function": "__init__"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_GDN_COMMIT_PROFILE",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/gpu/model_states/recoverssm.py",
+    "line": 38,
+    "function": "from_env"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_GDN_UPDATE_TILE",
+  "reads": [
+   {
+    "file": "vllm/third_party/flash_linear_attention/ops/fused_sigmoid_gating.py",
+    "line": 228,
+    "function": "<module>"
+   }
+  ],
+  "default": "default",
+  "comment": "tetnic knob (1Cat #1291 intent: small decode/verify batches leave the GPU under-filled with BV32 tiles). default = upstream tiles; auto = one warp per CTA and the largest BV that still gives >= 512 CTAs (V/BV * N * HV), upstream tiles when that would be BV32; or an explicit \"BV,num_warps\". tests_lab/bench_gdn_update_tile.py, TP=2 (HV 24), graph replay: auto vs default N=1 1.27x (BV4), N=2 1.10x (BV8), N=3 1.22x (BV16), N=4 1.14x (BV16).",
+  "owner": "any",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_INT4_SPLITK_VERIFY",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/ops/int4_per_token_head.py",
+    "line": 850,
+    "function": "_launch_packed_attn"
+   }
+  ],
+  "default": "1",
+  "comment": "Split-K also for short causal multi-query batches (spec-decode verify), as upstream #56148 does for the unified kernel: in 2D a verify step on a long context runs on (Q blocks x KV heads) programs only, each walking the whole context. VLLM_INT4_SPLITK_VERIFY=0 restores the 2D-only rule.",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_INT4_VERIFY_BLOCK_M",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/ops/int4_per_token_head.py",
+    "line": 829,
+    "function": "_launch_packed_attn"
+   }
+  ],
+  "default": "0",
+  "comment": "VLLM_INT4_VERIFY_BLOCK_M (tetnic): rows per program for short multi-query (spec verify) batches. Each Q block re-reads the whole packed KV, so a block that holds the full verify window reads it once per KV head instead of ceil(q / BLOCK_Q) times. 0 = the upstream rule above.",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_KV_CACHE_PAGES_CHECK",
+  "reads": [
+   {
+    "file": "vllm/model_executor/models/dflash_sm70.py",
+    "line": 30,
+    "function": "_sm70_scales"
+   },
+   {
+    "file": "vllm/v1/attention/backends/gdn_spec_state.py",
+    "line": 225,
+    "function": "gdn_gather_state_block_ids"
+   },
+   {
+    "file": "vllm/v1/attention/backends/gdn_spec_state.py",
+    "line": 251,
+    "function": "gdn_select_state_block_ids"
+   },
+   {
+    "file": "vllm/v1/attention/backends/gdn_spec_state.py",
+    "line": 286,
+    "function": "gdn_check_spec_state"
+   },
+   {
+    "file": "vllm/v1/core/kv_cache_pages.py",
+    "line": 213,
+    "function": "_clip_hit_counts"
+   },
+   {
+    "file": "vllm/v1/core/kv_cache_pages.py",
+    "line": 266,
+    "function": "_pages_by_group"
+   },
+   {
+    "file": "vllm/v1/core/kv_cache_pages.py",
+    "line": 377,
+    "function": "rswa_gap_blocks"
+   },
+   {
+    "file": "vllm/v1/core/kv_cache_pages.py",
+    "line": 417,
+    "function": "spec_step_pages"
+   },
+   {
+    "file": "vllm/v1/core/kv_cache_pages.py",
+    "line": 447,
+    "function": "can_allocate_pages"
+   },
+   {
+    "file": "vllm/v1/core/kv_cache_pages.py",
+    "line": 507,
+    "function": "pages_to_allocate"
+   },
+   {
+    "file": "vllm/v1/core/kv_cache_pages.py",
+    "line": 558,
+    "function": "hybrid_group_pattern"
+   },
+   {
+    "file": "vllm/v1/core/kv_cache_pages.py",
+    "line": 599,
+    "function": "hybrid_unify_max_page"
+   },
+   {
+    "file": "vllm/v1/core/kv_cache_pages.py",
+    "line": 672,
+    "function": "eagle_group_flags"
+   },
+   {
+    "file": "vllm/v1/core/kv_cache_pages.py",
+    "line": 720,
+    "function": "eagle_group_ids_fallback"
+   },
+   {
+    "file": "vllm/v1/core/kv_cache_pages.py",
+    "line": 758,
+    "function": "eagle_drop_mamba_checkpoint"
+   },
+   {
+    "file": "vllm/v1/core/kv_cache_pages.py",
+    "line": 789,
+    "function": "dflash2_gdn_chain_parent_ids_tensor"
+   },
+   {
+    "file": "vllm/v1/core/kv_cache_pages.py",
+    "line": 894,
+    "function": "gdn_common_spec_plan_from_tensors"
+   },
+   {
+    "file": "vllm/v1/core/kv_cache_pages.py",
+    "line": 963,
+    "function": "grouped_verify_tile_plan"
+   },
+   {
+    "file": "vllm/v1/core/kv_cache_pages.py",
+    "line": 1083,
+    "function": "plan_page_class_pools"
+   },
+   {
+    "file": "vllm/v1/worker/gpu/spec_decode/dflash2/walk_plan.py",
+    "line": 60,
+    "function": "dflash2_selector_walk_plan"
+   },
+   {
+    "file": "vllm/v1/worker/gpu/spec_decode/dflash2/walk_plan.py",
+    "line": 83,
+    "function": "dflash2_query_plan"
+   },
+   {
+    "file": "vllm/v1/worker/gpu/spec_decode/dflash2/walk_plan.py",
+    "line": 104,
+    "function": "dflash_sm70_scales"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_KV_CACHE_PAGES_CPP",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/gdn_spec_state.py",
+    "line": 44,
+    "function": "_ops"
+   },
+   {
+    "file": "vllm/v1/core/kv_cache_pages.py",
+    "line": 40,
+    "function": "_ops"
+   },
+   {
+    "file": "vllm/v1/core/kv_cache_pages.py",
+    "line": 71,
+    "function": "_core"
+   },
+   {
+    "file": "vllm/v1/worker/gpu/spec_decode/dflash2/walk_plan.py",
+    "line": 30,
+    "function": "_ops"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_KV_CORE_CHECK_EVERY",
+  "reads": [
+   {
+    "file": "vllm/v1/core/kv_core_shadow.py",
+    "line": 44,
+    "function": "__init__"
+   }
+  ],
+  "default": "256",
+  "comment": "",
+  "owner": "core",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_KV_CORE_QUIET",
+  "reads": [
+   {
+    "file": "vllm/v1/core/kv_core_quiet.py",
+    "line": 35,
+    "function": "kv_core_quiet_requested"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "core",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_KV_CORE_QUIET_CHECK",
+  "reads": [
+   {
+    "file": "vllm/v1/core/kv_core_quiet.py",
+    "line": 71,
+    "function": "__init__"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "core",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_KV_CORE_TABLES_CHECK_EVERY",
+  "reads": [
+   {
+    "file": "vllm/v1/core/kv_core_tables_shadow.py",
+    "line": 134,
+    "function": "__init__"
+   }
+  ],
+  "default": "64",
+  "comment": "",
+  "owner": "core",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_KV_LAZY_ZERO",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/utils.py",
+    "line": 800,
+    "function": "_allocate_kv_cache_buffer"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_KV_OFFLOAD_COPY_CHECK",
+  "reads": [
+   {
+    "file": "vllm/v1/simple_kv_offload/cuda_mem_ops.py",
+    "line": 351,
+    "function": "copy_blocks"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_KV_OFFLOAD_COVER_MAX_LEN",
+  "reads": [
+   {
+    "file": "vllm/v1/core/kv_cache_planning.py",
+    "line": 110,
+    "function": "_check_enough_kv_cache_memory"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "core",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_KV_OFFLOAD_CPP_COPY",
+  "reads": [
+   {
+    "file": "vllm/v1/simple_kv_offload/cuda_mem_ops.py",
+    "line": 31,
+    "function": "_cpp_ops"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_KV_OFFLOAD_CPP_DEST_MAP",
+  "reads": [
+   {
+    "file": "vllm/v1/simple_kv_offload/dest_map.py",
+    "line": 34,
+    "function": "_cpp_op"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_KV_OFFLOAD_DEST_MAP_CHECK",
+  "reads": [
+   {
+    "file": "vllm/v1/simple_kv_offload/dest_map.py",
+    "line": 193,
+    "function": "map_external_hits_to_dest"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_KV_SWA_POOL_SCALE",
+  "reads": [
+   {
+    "file": "vllm/v1/core/kv_cache_planning.py",
+    "line": 762,
+    "function": "_scale_swa_seat_pages"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "core",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_KV_ZONES",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/ops/kv_zone_shadow.py",
+    "line": 245,
+    "function": "make_zone_driver"
+   },
+   {
+    "file": "vllm/v1/core/kv_cache_planning.py",
+    "line": 830,
+    "function": "_kv_zones_reserve_bytes"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_KV_ZONES_PAGES",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/ops/kv_zone_shadow.py",
+    "line": 268,
+    "function": "make_zone_driver"
+   },
+   {
+    "file": "vllm/v1/core/kv_cache_planning.py",
+    "line": 849,
+    "function": "_kv_zones_reserve_bytes"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_KV_ZONES_RECENT",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/ops/kv_zone_shadow.py",
+    "line": 267,
+    "function": "make_zone_driver"
+   },
+   {
+    "file": "vllm/v1/core/kv_cache_planning.py",
+    "line": 848,
+    "function": "_kv_zones_reserve_bytes"
+   }
+  ],
+  "default": "16384",
+  "comment": "",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_KV_ZONES_SEATS",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/ops/kv_zone_shadow.py",
+    "line": 264,
+    "function": "make_zone_driver"
+   },
+   {
+    "file": "vllm/v1/core/kv_cache_planning.py",
+    "line": 845,
+    "function": "_kv_zones_reserve_bytes"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_KV_ZONES_SINK",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/ops/kv_zone_shadow.py",
+    "line": 266,
+    "function": "make_zone_driver"
+   }
+  ],
+  "default": "64",
+  "comment": "",
+  "owner": "worker",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_MAMBA_PREFILL_CHECK",
+  "reads": [
+   {
+    "file": "vllm/v1/core/sched/mamba_prefill.py",
+    "line": 195,
+    "function": "mamba_prefill_clip"
+   },
+   {
+    "file": "vllm/v1/core/sched/mamba_prefill.py",
+    "line": 298,
+    "function": "mamba_align_pages_to_allocate"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "core",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_MAMBA_PREFILL_CPP",
+  "reads": [
+   {
+    "file": "vllm/v1/core/sched/mamba_prefill.py",
+    "line": 39,
+    "function": "_ops"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "core",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_MINIMAX_M3_MSA_CUTLASS_MIN_BATCH",
+  "reads": [
+   {
+    "file": "vllm/models/minimax_m3/nvidia/sparse_attention_msa.py",
+    "line": 84,
+    "function": "_get_msa_cutlass_min_batch_size"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "any",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_MM_TOWER_STAGED",
+  "reads": [
+   {
+    "file": "vllm/model_executor/models/interfaces.py",
+    "line": 404,
+    "function": "_mark_tower_model"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_MORIIO_TRANSFER_TIMEOUT_S",
+  "reads": [
+   {
+    "file": "vllm/distributed/kv_transfer/kv_connector/v1/moriio/moriio_common.py",
+    "line": 375,
+    "function": "from_vllm_config"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_MTP_SHARE_IO",
+  "reads": [
+   {
+    "file": "vllm/model_executor/models/qwen3_5_mtp.py",
+    "line": 61,
+    "function": "<module>"
+   }
+  ],
+  "default": "0",
+  "comment": "When VLLM_MTP_SHARE_IO=1 (e.g. VRAM-constrained GPUs), the MTP draft shares the target model embed_tokens / lm_head modules instead of allocating its own bf16 copies (saves ~4GB for a 248K-vocab 9B). load_eagle_model replaces the PPMissingLayer placeholders below with the target modules.",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_PREEMPT_SOFT_PIN_STEPS",
+  "reads": [
+   {
+    "file": "vllm/v1/core/soft_pin.py",
+    "line": 31,
+    "function": "soft_pin_steps"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "core",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_PREFIX_BOUNDARY_HINT",
+  "reads": [
+   {
+    "file": "vllm/entrypoints/openai/chat_completion/prefix_boundary.py",
+    "line": 31,
+    "function": "enabled"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "api",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_PREFIX_CACHE_CHECK",
+  "reads": [
+   {
+    "file": "vllm/v1/core/prefix_cache_map.py",
+    "line": 295,
+    "function": "insert"
+   },
+   {
+    "file": "vllm/v1/core/prefix_cache_map.py",
+    "line": 305,
+    "function": "get"
+   },
+   {
+    "file": "vllm/v1/core/prefix_cache_map.py",
+    "line": 315,
+    "function": "contain"
+   },
+   {
+    "file": "vllm/v1/core/prefix_cache_map.py",
+    "line": 329,
+    "function": "pop"
+   },
+   {
+    "file": "vllm/v1/core/prefix_cache_map.py",
+    "line": 364,
+    "function": "longest_fa"
+   },
+   {
+    "file": "vllm/v1/core/prefix_cache_map.py",
+    "line": 394,
+    "function": "longest_mamba"
+   },
+   {
+    "file": "vllm/v1/core/prefix_cache_map.py",
+    "line": 437,
+    "function": "longest_swa"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "core",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_PREFIX_CACHE_CPP",
+  "reads": [
+   {
+    "file": "vllm/v1/core/prefix_cache_map.py",
+    "line": 31,
+    "function": "_cpp_mod"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "core",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_PROMPT_LOGPROBS_SLICE_ROWS",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/gpu/sample/prompt_logprob.py",
+    "line": 39,
+    "function": "prompt_logprobs_slice_rows"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_QWEN3_5_IMPL",
+  "reads": [
+   {
+    "file": "vllm/config/vllm.py",
+    "line": 154,
+    "function": "qwen3_5_uses_nvidia_impl"
+   }
+  ],
+  "default": "auto",
+  "comment": "",
+  "owner": "any",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_ROCM_PROMOTE_TORCH_SYMBOLS",
+  "reads": [
+   {
+    "file": "vllm/env_override.py",
+    "line": 116,
+    "function": "_maybe_promote_torch_symbols_for_rocm"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_SLOT_MAPPING_CHECK",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/slot_mapping.py",
+    "line": 210,
+    "function": "compute_slot_mapping"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_SLOT_MAPPING_CHECK_GPU",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/slot_mapping.py",
+    "line": 216,
+    "function": "compute_slot_mapping"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_SLOT_MAPPING_CPP",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/slot_mapping.py",
+    "line": 43,
+    "function": "_cpp_op"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_SM70_FA2_D256_LIBRARY",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 1683,
+    "function": "_get_sm70_splitd_d256_ops"
+   }
+  ],
+  "default": null,
+  "comment": "A partially cached Python interface can import successfully without registering its native operators. Source-overlay deployments can also intentionally keep the extension outside the checkout. In both cases, load only an explicitly selected sidecar and then validate the actual operator capability below.",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_SM70_FLASH_V100_0DOT3_COMPILE_GRAPH",
+  "reads": [
+   {
+    "file": "vllm/platforms/cuda.py",
+    "line": 378,
+    "function": "check_and_update_config"
+   }
+  ],
+  "default": "",
+  "comment": "",
+  "owner": "any",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_SM70_FP16_DECODE",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/triton_attn.py",
+    "line": 598,
+    "function": "_sm70_fp16_decode_prepare"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_SM70_FP16_DECODE_WAVES",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/ops/sm70_fp16_decode.py",
+    "line": 76,
+    "function": "default_max_parts"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_SM70_GDN_PREFILL",
+  "reads": [
+   {
+    "file": "vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py",
+    "line": 409,
+    "function": "_sm70_tilelang_prefill_enabled"
+   }
+  ],
+  "default": "fla",
+  "comment": "",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_SM70_GROUPED_LONG",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 813,
+    "function": "_try_grouped_long_decode"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_SM70_HADAMARD_FP16_MIN_ROWS",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/ops/int4_per_token_head.py",
+    "line": 1206,
+    "function": "<module>"
+   }
+  ],
+  "default": "0",
+  "comment": "Public API",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_SM70_INT4_DECODE",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 6158,
+    "function": "_sm70_int8_decode_ok"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_SM70_INT8_DECODE",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 6157,
+    "function": "_sm70_int8_decode_ok"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_SM70_INT8_DECODE_WAVES",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/ops/sm70_int8_decode.py",
+    "line": 71,
+    "function": "default_max_parts"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_SM70_INT8_MIXED_MAX_Q",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 6215,
+    "function": "_short_rows_int8_decode"
+   }
+  ],
+  "default": "63",
+  "comment": "Requests the prefill bridge does not take (< BRIDGE_MIN_Q rows) and at most VLLM_SM70_INT8_MIXED_MAX_Q rows (default 63, 1Cat #1298 intent: short chunks over long prefixes) are cut into <= 8-token pieces for the kernel.",
+  "owner": "worker",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_SM70_INT8_MIXED_ROWS",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 6206,
+    "function": "_short_rows_int8_decode"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_SM70_MTP_CONTEXT_BUCKET_PARTITION_SIZE",
+  "reads": [
+   {
+    "file": "vllm/v1/attention/backends/flash_attn_v100.py",
+    "line": 1119,
+    "function": "_mtp_context_bucket_partition_size_hint"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_SM70_TRITON_ADD_RMS_NORM",
+  "reads": [
+   {
+    "file": "vllm/platforms/cuda.py",
+    "line": 454,
+    "function": "check_and_update_config"
+   }
+  ],
+  "default": "0",
+  "comment": "Eager prefill: GemmaRMSNorm passes an fp32 weight, which vllm_c rejects -> native (~12 kernels/call). triton_f32w fuses it; it claims only uncompiled calls with >= MIN_ROWS rows (decode graphs unchanged). 0 = off.",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_SNAPSHOT_TIMEOUT_S",
+  "reads": [
+   {
+    "file": "vllm/snapshot/runtime.py",
+    "line": 196,
+    "function": "__init__"
+   }
+  ],
+  "default": "900",
+  "comment": "",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STORE_ADMIT_CHECK",
+  "reads": [
+   {
+    "file": "vllm/v1/simple_kv_offload/store_admit.py",
+    "line": 113,
+    "function": "admit_store"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_STORE_ADMIT_CPP",
+  "reads": [
+   {
+    "file": "vllm/v1/simple_kv_offload/store_admit.py",
+    "line": 31,
+    "function": "_ops"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_STRATA_CACHE_DECAY",
+  "reads": [
+   {
+    "file": "vllm/models/strata_moe/expert_store.py",
+    "line": 44,
+    "function": "<module>"
+   }
+  ],
+  "default": "0.7",
+  "comment": "",
+  "owner": "any",
+  "type": "float"
+ },
+ {
+  "name": "VLLM_STRATA_CACHE_DECAY_EVERY",
+  "reads": [
+   {
+    "file": "vllm/models/strata_moe/expert_store.py",
+    "line": 45,
+    "function": "<module>"
+   }
+  ],
+  "default": "4",
+  "comment": "",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STRATA_CACHE_EVERY",
+  "reads": [
+   {
+    "file": "vllm/models/strata_moe/expert_store.py",
+    "line": 97,
+    "function": "<module>"
+   }
+  ],
+  "default": "4",
+  "comment": "",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STRATA_CACHE_MIN_GAIN",
+  "reads": [
+   {
+    "file": "vllm/models/strata_moe/expert_store.py",
+    "line": 98,
+    "function": "<module>"
+   }
+  ],
+  "default": "1.5",
+  "comment": "",
+  "owner": "any",
+  "type": "float"
+ },
+ {
+  "name": "VLLM_STRATA_CACHE_MIN_USE",
+  "reads": [
+   {
+    "file": "vllm/models/strata_moe/expert_store.py",
+    "line": 99,
+    "function": "<module>"
+   }
+  ],
+  "default": "2",
+  "comment": "",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STRATA_CACHE_RULE",
+  "reads": [
+   {
+    "file": "vllm/models/strata_moe/expert_store.py",
+    "line": 96,
+    "function": "<module>"
+   }
+  ],
+  "default": "heat",
+  "comment": "tetnic: the cache's admission rule. \"heat\": every window, the hottest misses (up to CACHE_SWAPS) replace the coldest residents of their size class anywhere, when hotter. \"strata\" (Strata's adapt(), from its intent): every CACHE_EVERY windows, per layer, the non-resident experts used at least CACHE_MIN_USE times replace that layer's coldest residents while the gain is at least CACHE_MIN_GAIN; the best swaps by gain (up to CACHE_SWAPS) go; the heat decays by CACHE_DECAY after each round. Layers keep their share of the slots.",
+  "owner": "any",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_STRATA_CACHE_SEGMENT",
+  "reads": [
+   {
+    "file": "vllm/models/strata_moe/expert_store.py",
+    "line": 49,
+    "function": "<module>"
+   }
+  ],
+  "default": "256",
+  "comment": "The VRAM slot pool is allocated in segments of this many slots, so a prompt can borrow whole segments for its chunk buffers (lend / restore) and hand them back refilled with the hottest experts.",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STRATA_CACHE_SWAPS",
+  "reads": [
+   {
+    "file": "vllm/models/strata_moe/expert_store.py",
+    "line": 43,
+    "function": "<module>"
+   }
+  ],
+  "default": "24",
+  "comment": "The heat policy (Strata's). Replay of Flash-Next's parity prompts at 4878 slots (tools/strata/cache_sim.py): 24 swaps -> decode hit rate 61-83% (static profile 21-46%). VLLM_STRATA_CACHE_SWAPS=0 keeps the start placement.",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STRATA_CONV_CACHE",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/conv_cache.py",
+    "line": 41,
+    "function": "<module>"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_STRATA_CONV_CKPTS",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/conv_cache.py",
+    "line": 42,
+    "function": "<module>"
+   }
+  ],
+  "default": "6",
+  "comment": "",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STRATA_CONV_EVERY",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/conv_cache.py",
+    "line": 43,
+    "function": "<module>"
+   }
+  ],
+  "default": "16384",
+  "comment": "",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STRATA_CONV_LOG",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/conv_cache.py",
+    "line": 47,
+    "function": "<module>"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_STRATA_CONV_PARK_MIB",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/conv_cache.py",
+    "line": 44,
+    "function": "<module>"
+   }
+  ],
+  "default": "65536",
+  "comment": "",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STRATA_CONV_PARK_MIN",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/conv_cache.py",
+    "line": 46,
+    "function": "<module>"
+   }
+  ],
+  "default": "1024",
+  "comment": "",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STRATA_CONV_PARK_SLOTS",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/conv_cache.py",
+    "line": 45,
+    "function": "<module>"
+   }
+  ],
+  "default": "32",
+  "comment": "",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STRATA_CXX_INPUTS",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/runner.py",
+    "line": 53,
+    "function": "<module>"
+   }
+  ],
+  "default": "1",
+  "comment": "tetnic: a window's host inputs (tokens, QSA steps, positions, PLE rows) from one C++ call (tetnic_window_inputs) instead of the per-row Python; 0 = the Python path.",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_STRATA_CXX_LOOP",
+  "reads": [
+   {
+    "file": "vllm/models/strata_moe/expert_store.py",
+    "line": 73,
+    "function": "<module>"
+   }
+  ],
+  "default": "1",
+  "comment": "tetnic: the host dispatch's per-layer loop in C++ (tetnic_window_loop) when the segments are captured graphs; it removes the Python loop (~30 ms of a ~90 ms UD-Q4_K_XL verify window on a V100). 0 = the Python loop.",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_STRATA_DEBUG",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/vllm_model.py",
+    "line": 539,
+    "function": "forward"
+   },
+   {
+    "file": "vllm/models/qwen4_exp/strata/vllm_model.py",
+    "line": 612,
+    "function": "forward"
+   },
+   {
+    "file": "vllm/models/qwen4_exp/strata/vllm_model.py",
+    "line": 827,
+    "function": "compute_logits"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "any",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_STRATA_DEVPLAN",
+  "reads": [
+   {
+    "file": "vllm/models/strata_moe/expert_store.py",
+    "line": 52,
+    "function": "<module>"
+   }
+  ],
+  "default": null,
+  "comment": "tetnic all-GPU dispatch (see the module docstring). TAIL_SKIP: Strata's route tail skip on the device plan - a missing expert that every row of the window routes at rank >= TAIL_SKIP is dropped (0 = off; Strata's default is 7).",
+  "owner": "any",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_STRATA_EXPERT_PROFILE",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/runner.py",
+    "line": 79,
+    "function": "<module>"
+   }
+  ],
+  "default": "/opt/Strata/data/expert-profile.bin",
+  "comment": "",
+  "owner": "any",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_STRATA_EXPERT_SLOTS_MAX",
+  "reads": [
+   {
+    "file": "vllm/models/strata_moe/expert_store.py",
+    "line": 235,
+    "function": "__init__"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_STRATA_GGUF",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/vllm_model.py",
+    "line": 44,
+    "function": "<module>"
+   }
+  ],
+  "default": "",
+  "comment": "",
+  "owner": "any",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_STRATA_HIT_LOG",
+  "reads": [
+   {
+    "file": "vllm/models/strata_moe/expert_store.py",
+    "line": 76,
+    "function": "<module>"
+   }
+  ],
+  "default": "1024",
+  "comment": "tetnic: log the cache's hit rate (distinct experts per layer and window resident, Strata's measure) every N windows; 0 = off.",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STRATA_KV_DEBUG",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/runner.py",
+    "line": 84,
+    "function": "<module>"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_STRATA_KV_HOST_RESIDENT",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/vllm_model.py",
+    "line": 59,
+    "function": "<module>"
+   }
+  ],
+  "default": "0",
+  "comment": "KV host tier (2026-11-01, STRATA-INTEGRATION / FLASHNEXT-LONGCTX step 2): > 0 = QSA K/V cells per layer kept in VRAM; every layer's K/V lives in pinned host RAM (max_model_len cells) and kv_stream_resolve makes the blocks a step selects resident (Strata's kv-resident). One seat (max_num_seqs 1). vLLM keeps only a one-block sliding window per QSA layer (allocated, unused), so max_model_len no longer has to fit in VRAM. Prefix caching must be off here (the RAM conversation cache is step 4). 0 = the K/V in vLLM's KV pool, as before.",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_STRATA_KV_RESIDENT",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/runner.py",
+    "line": 83,
+    "function": "<module>"
+   }
+  ],
+  "default": "0",
+  "comment": "tetnic: KV streaming for the QSA layers (Strata's --kv-resident, from its intent; FLASHNEXT-LONGCTX.md): the own state's authoritative K/V in pinned host memory, VRAM holding this many cells per QSA layer as a page cache that a decode step fills with the blocks its selection names (kv_stream_resolve, inside the graphs). 0 = all in VRAM.",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_STRATA_KV_STAGE_LEND",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/vllm_model.py",
+    "line": 315,
+    "function": "__init__"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_STRATA_MAX_ROWS",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/vllm_model.py",
+    "line": 53,
+    "function": "<module>"
+   }
+  ],
+  "default": "8",
+  "comment": "",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STRATA_MTP",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/vllm_model.py",
+    "line": 64,
+    "function": "<module>"
+   },
+   {
+    "file": "vllm/v1/worker/gpu/spec_decode/__init__.py",
+    "line": 34,
+    "function": "init_speculator"
+   }
+  ],
+  "default": "0",
+  "comment": "MTP through vLLM (one request at a time, Strata's shape): with VLLM_STRATA_MTP=1 the model loads Strata's MTP layer (VLLM_STRATA_MTP_RT, runtime form) and the v2 worker's StrataMTPSpeculator (vllm/v1/worker/gpu/spec_decode/ strata_mtp) asks strata_propose() for drafts. Serve with speculative method ngram_gpu (the speculator replaces it) and --gdn-recover-state (one state slot per request; the model commits verify windows itself).",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_STRATA_MTP_GRAPHS",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/mtp.py",
+    "line": 26,
+    "function": "<module>"
+   }
+  ],
+  "default": "1",
+  "comment": "tetnic: the drafter's device work (front's per row count, rest's per row) replayed as CUDA graphs, captured on a key's second use; 0 = eager.",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_STRATA_MTP_MIN_P",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/vllm_model.py",
+    "line": 68,
+    "function": "<module>"
+   }
+  ],
+  "default": "0.5",
+  "comment": "a draft chain stops at the first draft whose draft-head probability is below this (Strata's --spec-min-p); the unused draft slots are -1: the model verifies only the real rows and vLLM's rejection stops at the -1",
+  "owner": "any",
+  "type": "float"
+ },
+ {
+  "name": "VLLM_STRATA_MTP_RT",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/vllm_model.py",
+    "line": 65,
+    "function": "<module>"
+   }
+  ],
+  "default": "/opt/Strata-data/mtp/rt",
+  "comment": "",
+  "owner": "any",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_STRATA_NUMA_INTERLEAVE",
+  "reads": [
+   {
+    "file": "vllm/models/strata_moe/expert_store.py",
+    "line": 40,
+    "function": "<module>"
+   }
+  ],
+  "default": "1",
+  "comment": "The arena's pages spread over every NUMA node (MPOL_INTERLEAVE while it is allocated). On the 2-socket xeon-ai-2 a layer's 7 CPU experts take 0.28 ms interleaved vs 0.40 ms on the loader's node; the pinned arena alone went from 28 to 13 ms of CPU pool per token. 0 = the default policy.",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_STRATA_NUMA_POOLS",
+  "reads": [
+   {
+    "file": "vllm/models/strata_moe/expert_store.py",
+    "line": 58,
+    "function": "<module>"
+   }
+  ],
+  "default": null,
+  "comment": "tetnic: one CPU pool per NUMA node (2-node hosts), each reading its own node's copy of the arena (2x the host RAM of the experts): the CPU half of the routed experts is memory-bound, and one socket's local reads matched both sockets reading the interleaved arena (UD-Q4_K_XL, V100 host). Off by default.",
+  "owner": "any",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_STRATA_OWN_CELLS",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/vllm_model.py",
+    "line": 49,
+    "function": "<module>"
+   }
+  ],
+  "default": "256",
+  "comment": "tetnic: the runner's own one-sequence state is never used here (every request's state is bound from vLLM's cache); its K/V pages shrink to this many cells, the rest goes to the expert cache.",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STRATA_POOL_CORES",
+  "reads": [
+   {
+    "file": "vllm/models/strata_moe/expert_store.py",
+    "line": 61,
+    "function": "<module>"
+   }
+  ],
+  "default": "",
+  "comment": "tetnic: the CPU expert pool's workers pinned to these logical processors (a cpulist, e.g. \"1-8,18-26\": one cluster per socket, as Strata's --pool-cores on xeon-ai-2); unset = one worker per physical core.",
+  "owner": "any",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_STRATA_PREFILL_CHUNK",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/prefill.py",
+    "line": 24,
+    "function": "<module>"
+   }
+  ],
+  "default": "2048",
+  "comment": "Tokens per chunk: VRAM ~0.5 MB per token of buffers (+ the GEMM scratch); bigger chunks read each streamed expert for more tokens (nearly every expert is streamed per layer from ~512 tokens on). Knob: VLLM_STRATA_PREFILL_CHUNK.",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STRATA_PREFILL_CPU_SHARE",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/prefill.py",
+    "line": 63,
+    "function": "<module>"
+   }
+  ],
+  "default": "0.6",
+  "comment": "tetnic: the CPU share (Strata's STRATA_PREFILL_CPU_SHARE, from its intent): in a chunk below CPU_SHARE_MAX tokens, the CPU pool (idle while a prompt is read) computes a fraction of the layer's non-resident routed experts, those the fewest tokens route to, instead of the GPU streaming them over PCIe; both run at once. \"auto\": the fraction where both sides end together, g / (c + g) from running means of the CPU's time per expert and the GPU's per streamed expert (CUDA events, read after the next layer's routing sync); a number: that fixed fraction; 0 = off. RTX 3060, IQ3_S, 250 / 500 / 1000-token prompts: fixed 0.6 -43 / -40 / -31% (0.5: -37 / -35 / -31%, 0.7: -49 / -37 / -16%); argmax equal, last-row KL <= 0.02. Default 0.6. \"auto\" is opt-in: its GPU side still counts all the layer's expert work per streamed expert, which drives the share to its cap (1000 tokens: 4.6 s vs 2.2 s fixed). Fused and MMQ layers. \"balance\": per layer, the CPU takes the k least-used non-resident experts for the k where both sides end together: CPU time a * k + b * (their tokens), a and b fitted online from the pool's measured times; GPU time (the rest) x the measured DMA time per streamed expert (copy-stream events around the staging copies, no compute in them). The first layers, before a fit, use BALANCE_START. RTX 3060 30 Oct, fixed shares: the best fraction falls with the length (150 tokens: 0.8 928 ms vs 0.6 1059; 500: 0.6 1544 vs 0.8 2000), which a fixed fraction cannot follow.",
+  "owner": "any",
+  "type": "float"
+ },
+ {
+  "name": "VLLM_STRATA_PREFILL_CPU_SHARE_MAX",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/prefill.py",
+    "line": 69,
+    "function": "<module>"
+   }
+  ],
+  "default": "1024",
+  "comment": "RTX 3060: 1280 tokens 3355 -> 2611 ms with the cap at 4096 instead of 1024 (share 0.6), shorter prompts the same.",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STRATA_PREFILL_EVEN",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/prefill.py",
+    "line": 95,
+    "function": "<module>"
+   }
+  ],
+  "default": "1",
+  "comment": "split a prompt call into equal chunks of at most CHUNK (8992 -> 2 x 4496, not 6656 + 2336: the same chunk count, so the same expert traffic, with smaller buffers that leave room for the stream ring)",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_STRATA_PREFILL_MEMLOG",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/runner.py",
+    "line": 825,
+    "function": "prefill"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "any",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_STRATA_PREFILL_MIN",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/prefill.py",
+    "line": 26,
+    "function": "<module>"
+   }
+  ],
+  "default": "64",
+  "comment": "Prompts shorter than this go through the decode windows (staging the experts costs more than it saves).",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STRATA_PREFILL_MMQ",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/prefill.py",
+    "line": 48,
+    "function": "<module>"
+   }
+  ],
+  "default": "1",
+  "comment": "tetnic: where the fused kernels do not run (sm_80+ only; a V100 is sm_70), llama.cpp's MMQ (Strata's Volta default) instead of the per-expert FP16 GEMMs: the weights stay quantized, a range's experts are gathered into one buffer and multiplied in one launch per product. Knob VLLM_STRATA_PREFILL_MMQ (0 = the FP16 GEMMs).",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_STRATA_PREFILL_PLE_BATCH",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/prefill.py",
+    "line": 35,
+    "function": "<module>"
+   }
+  ],
+  "default": "1",
+  "comment": "PLE in the prompt path as Strata's prefill does it (10-16): key / value projections as GEMMs over the chunk, the rest by native_ple_postops_batch. The per-token path re-read the 52 MB key + 13 MB value weights for every token (~190 us per token, 15% of a 28K prefill). Knobs: VLLM_STRATA_PREFILL_PLE_BATCH (1 = batched), _PLE_SUB (tokens per sub-batch).",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_STRATA_PREFILL_PLE_EXACT",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/prefill.py",
+    "line": 39,
+    "function": "<module>"
+   }
+  ],
+  "default": "0",
+  "comment": "_EXACT=1: the postops variant whose norms divide exactly as the per-token path (bitwise per token; it also writes history snapshots, 9 x 10240 floats per token, so sub-batches shrink to 256)",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_STRATA_PREFILL_PLE_SUB",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/prefill.py",
+    "line": 36,
+    "function": "<module>"
+   }
+  ],
+  "default": "1024",
+  "comment": "",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STRATA_PREFILL_PROF",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/prefill.py",
+    "line": 30,
+    "function": "<module>"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "any",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_STRATA_PREFILL_RING_HALF",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/prefill.py",
+    "line": 43,
+    "function": "<module>"
+   }
+  ],
+  "default": "64",
+  "comment": "Non-resident experts reach the GPU through a ring of VRAM staging slots by DMA (12.3 GB/s on the 3060's x16 link): reading them in place from pinned host memory ran at ~1 GB/s. The ring is two halves of RING_HALF slots: the copies of the next expert range overlap the compute of this one. Knob: VLLM_STRATA_PREFILL_RING_HALF (experts per range).",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STRATA_PREFILL_STREAM",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/prefill.py",
+    "line": 76,
+    "function": "<module>"
+   }
+  ],
+  "default": "1",
+  "comment": "tetnic: the continuous expert stream (expert_stream.py; Strata's stream-every-expert walk): in a chunk of STREAM_MIN tokens or more, one copy stream walks every non-resident expert of every layer through a byte ring of STREAM_MIB, lent from the expert cache per prompt like the chunk buffers, so PCIe works through attention / GDN instead of waiting for each layer's routing. Knobs VLLM_STRATA_PREFILL_STREAM (1 = on), _STREAM_MIN (tokens, default CPU_SHARE_MAX: the chunks without a CPU share), _STREAM_MIB (ring size; at least RING_HALF experts).",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_STRATA_PREFILL_STREAM_MAX_MIB",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/prefill.py",
+    "line": 90,
+    "function": "<module>"
+   }
+  ],
+  "default": "1536",
+  "comment": "",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STRATA_PREFILL_STREAM_MIB",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/prefill.py",
+    "line": 83,
+    "function": "<module>"
+   }
+  ],
+  "default": "-1",
+  "comment": "0 (default): the stream runs in the staging ring already allocated (2 x RING_HALF experts, no extra VRAM: at the production chunk the prompt path already borrows every expert segment, 11-02 window OOM with 512-768 MiB extra). -1 (default): auto - the runner sizes a ring per prompt from the VRAM actually free after the loan (minus the chunk peak, TOKEN_PEAK per token, and a margin), at most STREAM_MAX_MIB, and falls back to the staging ring when that is smaller than it.",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STRATA_PREFILL_STREAM_MIN",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/prefill.py",
+    "line": 77,
+    "function": "<module>"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "any",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_STRATA_PREFILL_STREAM_ROUTED",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/prefill.py",
+    "line": 89,
+    "function": "<module>"
+   }
+  ],
+  "default": "0.85",
+  "comment": "Stream every expert only while the prompt routes to nearly all of them (Strata streams all only when \"nearly all 512 are routed\"). The fraction of non-resident experts the previous streamed-size chunk actually routed decides the next one: >= STREAM_ROUTED stream, else the per-layer staging (routed experts only). 11-02 window: real text (code / prose) routes nearly all and the stream cut expert time 17%; a needle's repetitive filler routes few and the stream raised it 42-50%. The first chunk of a server streams (no measurement yet).",
+  "owner": "any",
+  "type": "float"
+ },
+ {
+  "name": "VLLM_STRATA_PREFILL_TOKEN_BYTES",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/prefill.py",
+    "line": 29,
+    "function": "<module>"
+   }
+  ],
+  "default": "600000",
+  "comment": "VRAM per chunk token for the chunk's buffers (measured at 512 tokens + margin); the expert cache lends segments when the free VRAM is short of chunk x this.",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STRATA_PREFILL_TOKEN_PEAK",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/prefill.py",
+    "line": 92,
+    "function": "<module>"
+   }
+  ],
+  "default": "430000",
+  "comment": "measured peak of the prompt path per chunk token (RTX 3060, IQ3_S, chunk 6656: 393 KB, 11-02) + margin",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STRATA_ROW_GRAPHS",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/runner.py",
+    "line": 78,
+    "function": "<module>"
+   }
+  ],
+  "default": "16",
+  "comment": "rows mode: CUDA graph sets kept per (T, the rows' state slots), least recently used dropped beyond this; 0 = eager",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_STRATA_RUNNER_PROF",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/runner.py",
+    "line": 50,
+    "function": "<module>"
+   },
+   {
+    "file": "vllm/models/qwen4_exp/strata/vllm_model.py",
+    "line": 778,
+    "function": "_mt_report"
+   },
+   {
+    "file": "vllm/models/strata_moe/expert_store.py",
+    "line": 46,
+    "function": "<module>"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "any",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_STRATA_SIZE_CLASSES",
+  "reads": [
+   {
+    "file": "vllm/models/strata_moe/expert_store.py",
+    "line": 54,
+    "function": "<module>"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_STRATA_STEP_TIMING",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/vllm_model.py",
+    "line": 52,
+    "function": "<module>"
+   }
+  ],
+  "default": "0",
+  "comment": "VLLM_STRATA_STEP_TIMING=1: per-64 decode-step split of the forward (rows kernels vs host prep) and the gap to the next forward (vLLM's share), printed",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_STRATA_SWAP_DEFER",
+  "reads": [
+   {
+    "file": "vllm/models/strata_moe/expert_store.py",
+    "line": 82,
+    "function": "<module>"
+   }
+  ],
+  "default": null,
+  "comment": "tetnic: the cache's swap-in copies issued a slice per layer inside the next C++ window loop (tetnic_swap_queue) instead of all at once after the window, where they delayed the loop's per-layer transfers; 0 = at once, 1 = while the CPU computes the layer's misses, 2 = while the GPU computes the layer (after its graph launch). Unset: what measured best per card (30 Oct, HumanEval decode, two runs each): 2 on the RTX 3060 (48.7/48.0 vs 47.8 at 1), 0 on the V100 (53.0/52.2 vs 52.8/51.9 at 2, 51.1/49.3 at 1; story probe 31.7/30.9 vs 28.9/28.8 at 2), so 0 below sm_80 and 2 from sm_80 on.",
+  "owner": "any",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_STRATA_TAIL_SKIP",
+  "reads": [
+   {
+    "file": "vllm/models/strata_moe/expert_store.py",
+    "line": 53,
+    "function": "<module>"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "any",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_STRATA_VRAM_HEADROOM_MIB",
+  "reads": [
+   {
+    "file": "vllm/models/qwen4_exp/strata/vllm_model.py",
+    "line": 46,
+    "function": "<module>"
+   }
+  ],
+  "default": "2600",
+  "comment": "VRAM experts: the store keeps this much VRAM free for vLLM's caches, activations and the prompt path (MiB).",
+  "owner": "any",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_TETNIC_ENGINE_STATE_DIR",
+  "reads": [
+   {
+    "file": "vllm/entrypoints/tetnic_knobs.py",
+    "line": 45,
+    "function": "<module>"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "api",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_TETNIC_INSTANCE",
+  "reads": [
+   {
+    "file": "vllm/entrypoints/tetnic_knobs.py",
+    "line": 466,
+    "function": "instance_name"
+   },
+   {
+    "file": "vllm/entrypoints/tetnic_knobs.py",
+    "line": 467,
+    "function": "instance_name"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "api",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_TETNIC_IPC_ABORT_ON_DISCONNECT",
+  "reads": [
+   {
+    "file": "vllm/entrypoints/tetnic_ipc.py",
+    "line": 107,
+    "function": "<module>"
+   }
+  ],
+  "default": "1",
+  "comment": "Abort a chat in the engine when its client is gone (gitea #188 D1: before this the ROUTER dropped the frames of a disconnected client silently, so its request kept prefilling/decoding for nobody and starved every live turn).",
+  "owner": "api",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_TETNIC_IPC_ADMIN_KEY_FILE",
+  "reads": [
+   {
+    "file": "vllm/entrypoints/tetnic_admin.py",
+    "line": 32,
+    "function": "<module>"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "api",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_TETNIC_IPC_APPLY_DEFAULT_KWARGS",
+  "reads": [
+   {
+    "file": "vllm/entrypoints/tetnic_ipc.py",
+    "line": 188,
+    "function": "__init__"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "api",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_TETNIC_IPC_DEFAULT_MAX_TOKENS",
+  "reads": [
+   {
+    "file": "vllm/entrypoints/tetnic_ipc.py",
+    "line": 110,
+    "function": "<module>"
+   }
+  ],
+  "default": "0",
+  "comment": "max_tokens for a chat that sends none (0 = off: all the room left in max_model_len, the pre-11-13 behaviour).",
+  "owner": "api",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_TETNIC_IPC_HOST",
+  "reads": [
+   {
+    "file": "vllm/entrypoints/tetnic_ipc.py",
+    "line": 529,
+    "function": "maybe_start"
+   }
+  ],
+  "default": "127.0.0.1",
+  "comment": "",
+  "owner": "api",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_TETNIC_IPC_PORT",
+  "reads": [
+   {
+    "file": "vllm/entrypoints/tetnic_ipc.py",
+    "line": 526,
+    "function": "maybe_start"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "api",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_TETNIC_IPC_PROGRESS_S",
+  "reads": [
+   {
+    "file": "vllm/entrypoints/tetnic_ipc.py",
+    "line": 102,
+    "function": "<module>"
+   }
+  ],
+  "default": "0",
+  "comment": "Prefill progress frames for chats with no content yet (gitea #188). 0 = off.",
+  "owner": "api",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_TETNIC_IPC_UTILITY_REQUIRE_KEY",
+  "reads": [
+   {
+    "file": "vllm/entrypoints/tetnic_ipc.py",
+    "line": 126,
+    "function": "<module>"
+   }
+  ],
+  "default": "0",
+  "comment": "Control utilities (pause/resume, cache resets, LoRA, weight version, block insert) need the door admin key when this is 1 (I-14). Default 0 until the member sends the key: it already calls reset_prefix_cache, set_weight_version and tetnic_scheduler.",
+  "owner": "api",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_TETNIC_LAYA_ALLOW_TRUNCATED",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/tetnic_laya.py",
+    "line": 80,
+    "function": "<module>"
+   }
+  ],
+  "default": "0",
+  "comment": "tetnic 2026-11-09: a state the runner would cut to fit its max_len is refused before the pause (\"truncated\"): an answer about part of the state answers a different question. 1 = allow and report truncated: true.",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_TETNIC_LAYA_BACKEND",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/tetnic_laya_runner.py",
+    "line": 55,
+    "function": "<module>"
+   }
+  ],
+  "default": "inline",
+  "comment": "Laya runs from the in-tree model (tetnic_laya_model: local weights, torch + transformers, no `laya` package; Daniel 2026-11-09). \"package\" keeps the old laya.load path reachable for comparison only; it imports the package lazily, so the default path never needs it installed.",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_TETNIC_LAYA_CHECKPOINT",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/tetnic_laya_runner.py",
+    "line": 57,
+    "function": "<module>"
+   }
+  ],
+  "default": "typed-decisions",
+  "comment": "",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_TETNIC_LAYA_CHECKPOINTS",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/tetnic_laya_runner.py",
+    "line": 62,
+    "function": "_checkpoint_list"
+   }
+  ],
+  "default": "",
+  "comment": "",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_TETNIC_LAYA_DOOR_DEADLINE_S",
+  "reads": [
+   {
+    "file": "vllm/entrypoints/tetnic_ipc.py",
+    "line": 99,
+    "function": "<module>"
+   }
+  ],
+  "default": "30",
+  "comment": "How long the door waits for a Laya round before answering \"timeout\". The round is NOT cancelled (a utility running between engine steps cannot be), so the door stays busy until it really returns -- a timeout is an honest \"still running\", never a release. 0 = wait as long as it takes.",
+  "owner": "api",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_TETNIC_LAYA_EST_MS_PER_CHOICE",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/tetnic_laya_runner.py",
+    "line": 97,
+    "function": "_est_per_choice"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_TETNIC_LAYA_EST_TABLE",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/tetnic_laya_runner.py",
+    "line": 91,
+    "function": "_est_tables"
+   }
+  ],
+  "default": null,
+  "comment": "",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_TETNIC_LAYA_H2D_GBPS",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/tetnic_laya.py",
+    "line": 77,
+    "function": "<module>"
+   }
+  ],
+  "default": "10",
+  "comment": "",
+  "owner": "worker",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_TETNIC_LAYA_MAX_LEN",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/tetnic_laya_runner.py",
+    "line": 112,
+    "function": "_max_len_overrides"
+   }
+  ],
+  "default": "",
+  "comment": "",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_TETNIC_LAYA_MAX_PAUSE_MS",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/tetnic_laya.py",
+    "line": 64,
+    "function": "<module>"
+   }
+  ],
+  "default": "250",
+  "comment": "",
+  "owner": "worker",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_TETNIC_LAYA_MODEL_MIB",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/tetnic_laya_runner.py",
+    "line": 152,
+    "function": "__init__"
+   }
+  ],
+  "default": "1024",
+  "comment": "",
+  "owner": "worker",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_TETNIC_LAYA_PAUSE_FACTOR",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/tetnic_laya.py",
+    "line": 67,
+    "function": "<module>"
+   }
+  ],
+  "default": "1.5",
+  "comment": "Daniel 2026-11-02: the pause budget is the duration of ONE Laya inference, nothing more. The ceiling of a round is the runner's estimated run time x PAUSE_FACTOR (at least PAUSE_FLOOR_MS for timing noise), never above MAX_PAUSE_MS.",
+  "owner": "worker",
+  "type": "float"
+ },
+ {
+  "name": "VLLM_TETNIC_LAYA_PAUSE_FLOOR_MS",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/tetnic_laya.py",
+    "line": 68,
+    "function": "<module>"
+   }
+  ],
+  "default": "10",
+  "comment": "",
+  "owner": "worker",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_TETNIC_LAYA_PRELOAD",
+  "reads": [
+   {
+    "file": "vllm/v1/engine/core.py",
+    "line": 269,
+    "function": "__init__"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "core",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_TETNIC_LAYA_RESERVE_MIB",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/tetnic_laya.py",
+    "line": 74,
+    "function": "<module>"
+   }
+  ],
+  "default": "auto",
+  "comment": "Reserve mode: set aside a round's memory ONCE (at warm-up; on Flash-Next taken from the expert cache for good), so a round does no memory work at all: pause = the inference, paused requests untouched. 0 = borrow per round. \"auto\" (default, Claude's call 2026-11-02 with Daniel's go-ahead): reserve the runner's own vram_bytes the first time a runner is warmed up or called; nothing is reserved while no runner is configured. A number = that many MiB; 0 = borrow per round (on a card with no spare memory most rounds are then refused as too_slow by the one-inference budget).",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_TETNIC_LAYA_RUNNER",
+  "reads": [
+   {
+    "file": "vllm/v1/engine/core.py",
+    "line": 268,
+    "function": "__init__"
+   },
+   {
+    "file": "vllm/v1/worker/tetnic_laya.py",
+    "line": 188,
+    "function": "_get_runner"
+   }
+  ],
+  "default": "",
+  "comment": "tetnic 2026-11-09: build + warm the Laya runner (all checkpoints) and its reserve now, before the server is ready. Lazily, the first laya op paid the load (2.7 s per checkpoint on amd5900) inside the engine, which does not step during a utility call. VLLM_TETNIC_LAYA_PRELOAD=0 restores the lazy behaviour.",
+  "owner": "any",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_TETNIC_LAYA_SKIP_INIT",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/tetnic_laya_model.py",
+    "line": 162,
+    "function": "__init__"
+   }
+  ],
+  "default": "1",
+  "comment": "Every weight is overwritten by the strict load below, so random init is skipped (12 s -> ~0 for ModernBERT-large on amd5900). Buffers computed in __init__ (rotary inv_freq) are still built; answers were checked identical both ways. VLLM_TETNIC_LAYA_SKIP_INIT=0 restores the slow path.",
+  "owner": "worker",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_TETNIC_LAYA_VRAM_MIB",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/tetnic_laya.py",
+    "line": 76,
+    "function": "<module>"
+   }
+  ],
+  "default": "1536",
+  "comment": "",
+  "owner": "worker",
+  "type": "int"
+ },
+ {
+  "name": "VLLM_TETNIC_LAYA_WEIGHTS",
+  "reads": [
+   {
+    "file": "vllm/v1/worker/tetnic_laya.py",
+    "line": 83,
+    "function": "<module>"
+   }
+  ],
+  "default": "~/models/laya",
+  "comment": "where Laya's weights live on this machine (handed to a runner that accepts weights_dir); see LAYA.md",
+  "owner": "worker",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_TETNIC_MODEL_DIR",
+  "reads": [
+   {
+    "file": "vllm/entrypoints/tetnic_admin.py",
+    "line": 515,
+    "function": "<module>"
+   }
+  ],
+  "default": null,
+  "comment": "--------------------------------------------------------------------------------------------- models",
+  "owner": "api",
+  "type": "string"
+ },
+ {
+  "name": "VLLM_TOKEN_CLIP_CHECK",
+  "reads": [
+   {
+    "file": "vllm/v1/core/sched/token_clip.py",
+    "line": 33,
+    "function": "_ops"
+   }
+  ],
+  "default": "0",
+  "comment": "",
+  "owner": "core",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_TOKEN_CLIP_CPP",
+  "reads": [
+   {
+    "file": "vllm/v1/core/sched/token_clip.py",
+    "line": 34,
+    "function": "_ops"
+   }
+  ],
+  "default": "1",
+  "comment": "",
+  "owner": "core",
+  "type": "bool"
+ },
+ {
+  "name": "VLLM_TRITON_ADD_RMS_NORM_MIN_ROWS",
+  "reads": [
+   {
+    "file": "vllm/kernels/triton/add_rms_norm_f32w.py",
+    "line": 30,
+    "function": "<module>"
+   }
+  ],
+  "default": "64",
+  "comment": "",
+  "owner": "any",
+  "type": "int"
+ }
+]

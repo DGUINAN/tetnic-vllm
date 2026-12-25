@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Custom normalization layers."""
 
+import os
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -12,6 +14,7 @@ from vllm import envs, ir
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.determinism.batch_invariant import rms_norm_batch_invariant
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
 
@@ -338,6 +341,25 @@ class RMSNormGated(CustomOp):
         self.group_size = group_size
         self.norm_before_gate = norm_before_gate
         self.reset_parameters()
+        # tetnic: with the custom op disabled (the default under inductor),
+        # eager calls (prefill above the compiled range) ran forward_native,
+        # ~6 fp32 temporaries the size of x per chunk; the fused Triton kernel
+        # allocates only the output. Traced calls keep the native path so
+        # compiled graphs are unchanged. VLLM_GATED_NORM_FUSED_EAGER=0 restores
+        # the old behaviour.
+        if (
+            self._forward_method == self.forward_native
+            and current_platform.is_cuda()
+            and os.environ.get("VLLM_GATED_NORM_FUSED_EAGER", "1") == "1"
+        ):
+            self._forward_method = self._forward_fused_eager
+
+    def _forward_fused_eager(
+        self, x: torch.Tensor, z: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if torch.compiler.is_compiling() or not x.is_cuda:
+            return self.forward_native(x, z)
+        return self.forward_cuda(x, z)
 
     def reset_parameters(self):
         torch.nn.init.ones_(self.weight)

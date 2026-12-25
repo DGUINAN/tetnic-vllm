@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+import os
 from typing import Any
 
 import torch
@@ -93,10 +94,17 @@ class DFlashSpeculator(DraftModelSpeculator):
         # Multimodal inputs not currently supported.
         self.supports_mm_inputs = False
 
-        # Fill-in: bonus + N mask queries; anchor-first: N queries, the anchor
-        # predicting the first draft token. See _prepare_dflash_inputs_kernel.
-        self.sample_from_anchor = speculator_config.sample_from_anchor
-        self.num_query_per_req = speculator_config.num_query_tokens
+        # Each request emits exactly (bonus + N mask) query tokens per step.
+        # (Ours again on the new base: speculator_config.num_query_tokens is
+        # still absent from this tree, and the merged code below rejects
+        # sample_from_anchor=True for DFlash and sets it itself.)
+        from vllm.v1.worker.gpu.spec_decode.dflash2.walk_plan import (
+            dflash2_query_plan,
+        )
+
+        n_query, sample_start = dflash2_query_plan(self.num_speculative_steps)
+        self.num_query_per_req = n_query
+        self._dflash_sample_start = sample_start
 
         self.parallel_drafting_token_id = get_parallel_drafting_token_id(
             self.draft_model_config.hf_config
@@ -107,6 +115,21 @@ class DFlashSpeculator(DraftModelSpeculator):
         self.requires_non_causal = dflash_has_any_non_causal(
             self.draft_model_config.hf_config
         )
+
+        # Whether the anchor query position is itself a prediction. DFlash default uses
+        # the anchor as the bonus token (only mask tokens predict); DSpark samples from
+        # the anchor and the N-1 mask token positions. See _prepare_dflash_inputs_kernel
+        dflash_config = (
+            getattr(self.draft_model_config.hf_config, "dflash_config", None) or {}
+        )
+        if dflash_config.get("sample_from_anchor", False):
+            raise ValueError(
+                "sample_from_anchor=True is not supported for DFlash. "
+                "DFlash uses a fixed 1+N query layout where the anchor "
+                "is the bonus token."
+            )
+        self.sample_from_anchor = False
+        self.mask_token_id = int(dflash_config.get("mask_token_id", 0) or 0)
 
         # Context positions for the K/V precompute, populated by prepare_dflash_inputs.
         self.context_positions = torch.zeros(
@@ -174,6 +197,9 @@ class DFlashSpeculator(DraftModelSpeculator):
             and not self.context_kv_only
             and not self._replicated_pcp_draft
         )
+        if os.environ.get("VLLM_DFLASH_EAGER_DRAFT", "0") == "1":
+            wants_full = False
+            logger.info("DFlash draft CUDA graphs off (VLLM_DFLASH_EAGER_DRAFT=1).")
         supports_full = (
             self.attn_cg_support.min_cg_support.value
             >= AttentionCGSupport.UNIFORM_BATCH.value
@@ -530,8 +556,8 @@ class DFlashSpeculator(DraftModelSpeculator):
         )
 
     def supports_batch_sharded_draft_logits(self) -> bool:
-        # PCPManager.sync_drafts indexes draft logits by request slot.
-        return not self._has_target_pcp
+        # PCP draft synchronization indexes logits by request slot.
+        return not self._replicated_pcp_draft
 
     @torch.inference_mode()
     def propose(
@@ -612,7 +638,7 @@ class DFlashSpeculator(DraftModelSpeculator):
                 self.block_tables.gather_block_tables(
                     input_batch.idx_mapping, num_reqs_padded=num_reqs
                 )
-            else:
+            elif self._replicated_pcp_draft:
                 # The target's dummy run only initializes PCP-local tables.
                 self.block_tables.get_dummy_block_tables(num_reqs)
 
@@ -759,6 +785,35 @@ class DFlashSpeculator(DraftModelSpeculator):
                 cudagraph_runtime_mode=batch_desc.cg_mode,
             )
 
+        if not dummy_run:
+            from vllm.v1.worker.gpu.spec_decode.dflash2.first_step_dump import (
+                dump_dflash_propose,
+            )
+
+            # The context slots _precompute_context_kv wrote (upstream #57632
+            # moved the write into the draft graph; rebuilt here for the dump).
+            if self._layer_group_idx is not None:
+                context_slots = [
+                    self._context_slot_mappings[gidx][:num_target_tokens]
+                    for gidx in self._layer_group_idx
+                ]
+            else:
+                context_slots = self._context_slot_mappings[0][:num_target_tokens]
+
+            dump_dflash_propose(
+                dummy_run=dummy_run,
+                num_reqs=num_reqs,
+                num_target_tokens=num_target_tokens,
+                draft_tokens=self.draft_tokens[:num_reqs],
+                last_sampled=last_sampled,
+                context_slots=context_slots,
+                hidden_states=self.hidden_states[:num_target_tokens],
+                mask_token_id=self.mask_token_id,
+                sample_indices=self.sample_indices,
+                sample_idx_mapping=self.sample_idx_mapping,
+                query_input_ids=self.input_buffers.input_ids[: self.num_query_per_req],
+                candidate_head=getattr(self, "_last_cand_row", None),
+            )
         return self.draft_tokens[:num_reqs]
 
 
@@ -931,12 +986,22 @@ def _prepare_dflash_inputs_kernel(
     valid_ctx_end = ctx_end - num_rejected
     num_valid_ctx = valid_ctx_end - ctx_start
 
+    # A dummy run passes idx_mapping == -1 (no request-state row): its bonus
+    # token is 0, like the dummy target input_ids, and it copies no sampling
+    # state. Unmasked, these loads read (and the stores below write) the
+    # element before each request-state buffer.
+    has_state = req_state_idx >= 0
+
     num_sampled = tl.load(num_sampled_ptr + req_idx)
     if num_sampled > 0:
-        bonus_token = tl.load(last_sampled_ptr + req_state_idx).to(tl.int32)
+        bonus_token = tl.load(
+            last_sampled_ptr + req_state_idx, mask=has_state, other=0
+        ).to(tl.int32)
     else:
         # Chunked prefilling: splice in the next prefill token.
-        bonus_token = tl.load(next_prefill_tokens_ptr + req_state_idx).to(tl.int32)
+        bonus_token = tl.load(
+            next_prefill_tokens_ptr + req_state_idx, mask=has_state, other=0
+        ).to(tl.int32)
 
     last_valid_pos = tl.load(target_positions_ptr + valid_ctx_end - 1)
     query_base = req_idx * num_query_per_req
@@ -1047,12 +1112,19 @@ def _prepare_dflash_inputs_kernel(
             tl.minimum(last_valid_pos + 1 + num_query_per_req, max_model_len),
         )
         # Copy sampling state.
-        draft_temp = tl.load(temperature_ptr + req_state_idx)
+        draft_temp = tl.load(
+            temperature_ptr + req_state_idx, mask=has_state, other=0.0
+        )
         tl.store(
             out_temperature_ptr + req_state_idx,
             draft_temp,
+            mask=has_state,
         )
-        tl.store(out_seeds_ptr + req_state_idx, tl.load(seeds_ptr + req_state_idx))
+        tl.store(
+            out_seeds_ptr + req_state_idx,
+            tl.load(seeds_ptr + req_state_idx, mask=has_state, other=0),
+            mask=has_state,
+        )
 
 
 def prepare_dflash_inputs(
@@ -1093,10 +1165,13 @@ def prepare_dflash_inputs(
     max_model_len: int,
     sample_from_anchor: bool = False,
     num_reqs_override: int | None = None,
+    idx_mapping: torch.Tensor | None = None,
 ) -> None:
     num_reqs = input_batch.num_reqs if num_reqs_override is None else num_reqs_override
     assert num_reqs <= input_batch.num_reqs
     assert num_reqs > 0
+    if idx_mapping is None:
+        idx_mapping = input_batch.idx_mapping
     # Cover the longest possible per-request span (ctx + query). Use the max
     # per-request query length, not the total token count across the batch.
     max_target_query_len = int(input_batch.num_scheduled_tokens[:num_reqs].max())
@@ -1119,7 +1194,7 @@ def prepare_dflash_inputs(
         seeds,
         input_batch.positions,
         input_batch.query_start_loc,
-        input_batch.idx_mapping,
+        idx_mapping,
         last_sampled,
         next_prefill_tokens,
         num_sampled,

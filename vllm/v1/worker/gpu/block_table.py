@@ -13,6 +13,42 @@ from vllm.v1.worker.gpu.buffer_utils import (
     UvaBackedTensor,
     _load_ptr,
 )
+from vllm.v1.worker.slot_mapping import (
+    cpp_slot_mapping_available,
+    compute_slot_mapping,
+)
+
+
+def make_slot_mappings(
+    num_groups: int, num_tokens: int, device: torch.device
+) -> torch.Tensor:
+    """Allocate a [num_groups, num_tokens] int64 slot-mapping buffer.
+
+    Each group's row is handed to attention as its own tensor, and some
+    kernels assume an aligned base address (DeepSeek-V4's CuTe DSL compressor
+    requires 64 bytes). Pad the row stride so every row starts 128-byte
+    aligned whatever num_tokens is.
+    """
+    buffer = torch.zeros(
+        num_groups, round_up(num_tokens, 16), dtype=torch.int64, device=device
+    )
+    return buffer[:, :num_tokens]
+
+
+def make_slot_mappings(
+    num_groups: int, num_tokens: int, device: torch.device
+) -> torch.Tensor:
+    """Allocate a [num_groups, num_tokens] int64 slot-mapping buffer.
+
+    Each group's row is handed to attention as its own tensor, and some
+    kernels assume an aligned base address (DeepSeek-V4's CuTe DSL compressor
+    requires 64 bytes). Pad the row stride so every row starts 128-byte
+    aligned whatever num_tokens is.
+    """
+    buffer = torch.zeros(
+        num_groups, round_up(num_tokens, 16), dtype=torch.int64, device=device
+    )
+    return buffer[:, :num_tokens]
 
 
 def make_slot_mappings(
@@ -67,6 +103,7 @@ class BlockTables:
         if dcp_sharded is None:
             dcp_sharded = [True] * self.num_kv_cache_groups
         assert len(dcp_sharded) == self.num_kv_cache_groups
+        self._dcp_sharded = [bool(x) for x in dcp_sharded]
         self.dcp_sharded = torch.tensor(dcp_sharded, dtype=torch.bool, device=device)
         # Per group, how many tokens below a request's first scheduled position
         # attention can still read; 0 disables it for the group. Under context
@@ -252,6 +289,35 @@ class BlockTables:
         num_reqs = idx_mapping.shape[0]
         num_groups = self.num_kv_cache_groups
         slot_mappings = self.slot_mappings if out is None else out
+        # C++ sidecar: same slot formula as v1/worker/block_table.py.
+        # Per-group launch; Triton is VLLM_SLOT_MAPPING_CPP=0.
+        if cpp_slot_mapping_available():
+            qsl = query_start_loc[: num_reqs + 1]
+            idx = idx_mapping if idx_mapping.is_contiguous() else idx_mapping.contiguous()
+            for g in range(num_groups):
+                row = slot_mappings[g]
+                if not self._slot_mapping_enabled[g]:
+                    row.fill_(PAD_SLOT_ID)
+                    continue
+                # Unsharded groups (dcp_sharded False) keep every token on each
+                # rank, as in the Triton kernel: no DCP interleave for them.
+                sharded = self._dcp_sharded[g]
+                compute_slot_mapping(
+                    qsl,
+                    positions,
+                    self.block_tables[g].gpu,
+                    row,
+                    # Tables hold manager blocks; attention groups map them
+                    # to kernel blocks at metadata build (upstream 02e55d2af3).
+                    block_size=int(self.block_sizes[g]),
+                    kv_cache_block_size=int(self.block_sizes[g]),
+                    blocks_per_kv_block=1,
+                    cp_world_size=int(self.cp_size) if sharded else 1,
+                    cp_rank=int(self.cp_rank) if sharded else 0,
+                    cp_interleave=int(self.cp_interleave),
+                    idx_mapping=idx,
+                )
+            return slot_mappings[:, :num_tokens_padded]
         _compute_slot_mappings_kernel[(num_groups, num_reqs + 1)](
             slot_mappings.shape[1],
             idx_mapping,
@@ -276,7 +342,9 @@ class BlockTables:
         # Fill the entire slot_mappings tensor, not just the first `num_tokens` entries.
         # This is because the padding logic is complex and kernels may access beyond
         # the requested range.
-        self.slot_mappings.fill_(PAD_SLOT_ID)
+        # Dummy compile/capture: 0 is the reserved null block. PAD_SLOT_ID (-1)
+        # trips aten vectorized_gather `ind >= 0` on GDN (Cycle 67).
+        self.slot_mappings.fill_(0)
         # NOTE(woosuk): The output may be used for CUDA graph capture.
         # Therefore, this method must return the persistent tensor
         # with the same memory address as that used during the model's forward pass,
@@ -386,8 +454,8 @@ def _compute_slot_mappings_kernel(
         sharded = tl.load(dcp_sharded + group_id)
 
     req_state_idx = tl.load(idx_mapping + batch_idx)
-    # idx_mapping == -1 marks a dummy (or CUDA-graph padding) request that owns
-    # no blocks: never read its block-table row and emit PAD for its tokens.
+    # idx_mapping == -1 marks a dummy / CUDA-graph pad row: no blocks.
+    # Never read its table row (stale ids can sit in prefix cache).
     is_real_req = req_state_idx >= 0
     start_idx = tl.load(query_start_loc + batch_idx)
     end_idx = tl.load(query_start_loc + batch_idx + 1)

@@ -47,6 +47,7 @@ class GDNBuildTestCase:
     expected_num_prefills: int
     expected_num_prefill_tokens: int
     expected_num_spec_decodes: int
+    expected_is_spec_prefix_contiguous: bool = False
 
 
 GDN_BUILD_TEST_CASES = {
@@ -149,12 +150,26 @@ GDN_BUILD_TEST_CASES = {
         expected_num_prefill_tokens=1,
         expected_num_spec_decodes=1,
     ),
+    # Decode-first (spec-prefix) mixed batch hits the contiguous slice path
+    "spec_prefix_with_reclassified_decode_and_padding": GDNBuildTestCase(
+        seq_lens=[68, 68, 65, 50, 16],
+        query_lens=[3, 3, 1, 50, 0],
+        num_decode_draft_tokens=[2, 2, -1, -1, -1],
+        num_speculative_tokens=2,
+        expected_num_decodes=0,
+        expected_num_prefills=2,
+        expected_num_prefill_tokens=51,
+        expected_num_spec_decodes=2,
+        expected_is_spec_prefix_contiguous=True,
+    ),
 }
 
 
 def _create_gdn_builder(
     num_speculative_tokens: int = 0,
     full_cuda_graph: bool = False,
+    recover_state: bool = False,
+    mamba_cache_mode: str = "none",
     adaptive_verification: bool = False,
 ) -> GDNAttentionMetadataBuilder:
     """Create a GDNAttentionMetadataBuilder with minimal config."""
@@ -162,6 +177,8 @@ def _create_gdn_builder(
         model_name="Qwen/Qwen3.5-0.8B",
         block_size=BLOCK_SIZE,
     )
+    vllm_config.cache_config.gdn_recover_state = recover_state
+    vllm_config.cache_config.mamba_cache_mode = mamba_cache_mode
     vllm_config.compilation_config.cudagraph_mode = (
         CUDAGraphMode.FULL_AND_PIECEWISE if full_cuda_graph else CUDAGraphMode.NONE
     )
@@ -171,6 +188,11 @@ def _create_gdn_builder(
             num_speculative_tokens=num_speculative_tokens,
             enable_adaptive_verification=adaptive_verification,
         )
+    # Fork adaptation: the fork's MambaSpec has no mamba_cache_mode /
+    # num_speculative_blocks fields. Cache mode lives on cache_config (set
+    # above); the builder derives speculative blocks from vllm_config, which
+    # returns 0 under gdn_recover_state — matching the upstream helper's
+    # `0 if recover_state else num_speculative_tokens`.
     mamba_spec = MambaSpec(
         block_size=BLOCK_SIZE,
         shapes=((16, 64),),
@@ -207,6 +229,7 @@ def _build(
     batch_spec: BatchSpec,
     num_decode_draft_tokens: list[int] | None = None,
     block_table: torch.Tensor | None = None,
+    num_accepted_tokens: list[int] | None = None,
 ) -> GDNAttentionMetadata:
     """Build GDN attention metadata, optionally with spec-decode kwargs."""
     common = _common_attn_metadata(builder, batch_spec)
@@ -217,10 +240,72 @@ def _build(
         kwargs["num_decode_draft_tokens_cpu"] = torch.tensor(
             num_decode_draft_tokens, dtype=torch.int32
         )
-        kwargs["num_accepted_tokens"] = torch.ones(
-            batch_spec.batch_size, dtype=torch.int32, device=DEVICE
+        accepted = (
+            num_accepted_tokens
+            if num_accepted_tokens is not None
+            else [1] * batch_spec.batch_size
+        )
+        kwargs["num_accepted_tokens"] = torch.tensor(
+            accepted, dtype=torch.int32, device=DEVICE
         )
     return builder.build(common_prefix_len=0, common_attn_metadata=common, **kwargs)
+
+
+def _spec_prefix_block_table(num_reqs: int, num_cols: int) -> torch.Tensor:
+    """Column-identifying block table: value = row*100 + column, so a
+    state-id selection reveals exactly which block-table column was picked."""
+    return torch.tensor(
+        [[i * 100 + j for j in range(num_cols)] for i in range(num_reqs)],
+        dtype=torch.int32,
+    )
+
+
+def test_spec_prefix_non_spec_state_uses_accepted_count():
+    """Prefix path must select a non-spec row's state by accepted count,
+    like the argsort path — column 0 is only right for accepted == 1."""
+    builder = _create_gdn_builder(2)
+    num_spec = 2
+    num_cols = (68 + BLOCK_SIZE - 1) // BLOCK_SIZE + num_spec  # 5 blocks + 2
+
+    # Prefix batch: two spec decodes lead, then a plain decode that drafted
+    # on the previous step (accepted=2) and a real prefill.
+    prefix_batch = BatchSpec(seq_lens=[68, 68, 65, 50], query_lens=[3, 3, 1, 50])
+    prefix_table = _spec_prefix_block_table(4, num_cols)
+    prefix_meta = _build(
+        builder,
+        prefix_batch,
+        [2, 2, -1, -1],
+        block_table=prefix_table,
+        num_accepted_tokens=[1, 1, 2, 1],
+    )
+    assert prefix_meta.is_spec_prefix_contiguous is True
+    # Columns picked (value % 100 under the row*100+col encoding). Note
+    # prefix caching is on in the test config, so mamba_get_block_table_
+    # tensor gathers each row from (seq_len-1)//BLOCK_SIZE: row 2 (len 65)
+    # starts at column 4, row 3 (len 50) at column 3. The plain decode's
+    # accepted=2 moves one column past its base; the prefill stays on it.
+    # The column-0 bug would give [4, 3] here.
+    prefix_cols = [
+        v % 100 for v in prefix_meta.non_spec_state_indices_tensor.tolist()
+    ]
+    assert prefix_cols == [5, 3]
+
+    # Same requests with spec rows last: argsort path, same selection.
+    argsort_batch = BatchSpec(seq_lens=[65, 50, 68, 68], query_lens=[1, 50, 3, 3])
+    argsort_table = _spec_prefix_block_table(4, num_cols)
+    argsort_meta = _build(
+        builder,
+        argsort_batch,
+        [-1, -1, 2, 2],
+        block_table=argsort_table,
+        num_accepted_tokens=[2, 1, 1, 1],
+    )
+    assert argsort_meta.is_spec_prefix_contiguous is False
+    argsort_cols = [
+        v % 100 for v in argsort_meta.non_spec_state_indices_tensor.tolist()
+    ]
+    assert argsort_cols == [5, 3]
+    assert prefix_cols == argsort_cols
 
 
 @pytest.mark.parametrize(
@@ -236,6 +321,9 @@ def test_gdn_build_classification(test_case: GDNBuildTestCase):
     assert meta.num_prefills == test_case.expected_num_prefills
     assert meta.num_prefill_tokens == test_case.expected_num_prefill_tokens
     assert meta.num_spec_decodes == test_case.expected_num_spec_decodes
+    assert (
+        meta.is_spec_prefix_contiguous is test_case.expected_is_spec_prefix_contiguous
+    )
     if meta.spec_state_indices_tensor is not None:
         assert len(meta.spec_state_indices_tensor) == meta.num_spec_decodes
 
@@ -290,6 +378,53 @@ def test_update_block_table_matches_build(
         # FULL graph state indices land in this group's own buffers.
         if full_cuda_graph and meta.num_prefills == 0 and actual is not None:
             assert actual.data_ptr() == getattr(dst, field).data_ptr()
+    if meta.is_spec_prefix_contiguous:
+        assert meta.spec_state_indices_tensor is not None
+        assert meta.spec_state_indices_tensor.is_contiguous()
+
+
+@pytest.mark.parametrize("enable_prefix_caching", [False, True])
+def test_update_block_table_non_spec_state_uses_accepted_count(
+    enable_prefix_caching: bool,
+):
+    """update_block_table() must select a non-spec row's state by accepted
+    count, like build() — column 0 is only right for accepted == 1."""
+    batch = BatchSpec(seq_lens=[68, 68, 65, 50], query_lens=[3, 3, 1, 50])
+    src, dst, ref = (_create_gdn_builder(2) for _ in range(3))
+    for builder in (src, dst, ref):
+        builder.vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
+    num_cols = (68 + BLOCK_SIZE - 1) // BLOCK_SIZE + 2  # 5 blocks + num_spec
+    # +1: block id 0 is a null sentinel for gdn_check_spec_state when the
+    # raw (non-prefix-cached) table is read.
+    table = _spec_prefix_block_table(4, num_cols) + 1
+    if enable_prefix_caching:
+        # MRV2 precomputes these for every Mamba group each step.
+        aligned = mamba_get_block_table_tensor(
+            table,
+            torch.tensor(batch.seq_lens, dtype=torch.int32, device=DEVICE),
+            ref.kv_cache_spec,
+            True,
+            ref.num_speculative_blocks,
+        )
+        dst.mamba_aligned_state_indices = ref.mamba_aligned_state_indices = aligned
+    draft_tokens = [2, 2, -1, -1]
+    # The plain decode (row 2) drafted last step: accepted=2.
+    accepted = [1, 1, 2, 1]
+    expected = _build(
+        ref, batch, draft_tokens, block_table=table, num_accepted_tokens=accepted
+    )
+    source = _build(src, batch, draft_tokens, num_accepted_tokens=accepted)
+    assert expected.is_spec_prefix_contiguous is True
+
+    meta = dst.update_block_table(
+        source, table, torch.zeros(1, dtype=torch.int64, device=DEVICE)
+    )
+    torch.testing.assert_close(
+        meta.non_spec_state_indices_tensor, expected.non_spec_state_indices_tensor
+    )
+    torch.testing.assert_close(
+        meta.prefill_state_indices, expected.prefill_state_indices
+    )
 
 
 def test_has_initial_state_after_reclassification():
@@ -331,14 +466,80 @@ def test_full_cudagraph_spec_metadata_uses_request_count():
     assert meta.num_accepted_tokens.shape == (batch.batch_size,)
 
 
+@pytest.mark.parametrize("full_cuda_graph", [False, True])
+def test_recover_state_spec_decode_reads_one_state(full_cuda_graph: bool):
+    """--gdn-recover-state: a spec decode has one running state, no slots."""
+    builder = _create_gdn_builder(
+        num_speculative_tokens=3, full_cuda_graph=full_cuda_graph, recover_state=True
+    )
+    batch = BatchSpec(seq_lens=[80, 96], query_lens=[4, 4])
+    meta = _build(builder, batch, num_decode_draft_tokens=[3, 3])
+
+    assert meta.spec_state_indices_tensor is not None
+    assert meta.spec_state_indices_tensor.shape == (batch.batch_size, 1)
+    assert meta.recover_running_tokens.tolist() == [77, 93]
+    assert meta.recover_batch_rows.tolist() == [0, 1]
+    assert meta.recover_prev_state_indices is None  # no checkpoints in "none"
+
+
+def test_recover_state_commit_inputs_mixed_batch():
+    """Commit inputs cover only spec decodes, in batch-row order; in align mode
+    the checkpoint target is the block before the running one."""
+    builder = _create_gdn_builder(
+        num_speculative_tokens=2, recover_state=True, mamba_cache_mode="align"
+    )
+    batch = BatchSpec(seq_lens=[65, 40, 20], query_lens=[3, 1, 3])
+    common = create_common_attn_metadata(batch, BLOCK_SIZE, DEVICE)
+    meta = builder.build(
+        common_prefix_len=0,
+        common_attn_metadata=common,
+        num_decode_draft_tokens_cpu=torch.tensor([2, -1, 2], dtype=torch.int32),
+        num_accepted_tokens=torch.ones(3, dtype=torch.int32, device=DEVICE),
+    )
+
+    assert meta.num_spec_decodes == 2
+    assert meta.recover_batch_rows.tolist() == [0, 2]
+    assert meta.recover_running_tokens.tolist() == [63, 18]
+    table = common.block_table_tensor
+    # Running column (seq_len - 1) // 16 is 4 and 1; the block before it.
+    assert meta.recover_prev_state_indices.tolist() == [
+        int(table[0, 3]),
+        int(table[2, 0]),
+    ]
+
+
+
+def _with_state_slots(common, num_spec: int):
+    """Give spec rows the GDN state-slot width the runtime allocates.
+
+    tetnic (2026-10-31 merge, progress-reports/TEST-CHANGES.md): the shared
+    attention fixture sizes block tables from seq_len only (1 column for the
+    one-token capture rows, 7 for seq_len 112), but a GDN layer without
+    --gdn-recover-state keeps num_spec + 1 state slots per spec request
+    (MambaSpec) and tetnic validates that width (gdn_check_spec_state, the
+    SM70 state contract). Same intent, realistic table: distinct live ids
+    (> 0; 0 is the null slot).
+    """
+    bt = common.block_table_tensor
+    width = num_spec + 1
+    if bt.size(1) >= width:
+        return common
+    n = bt.size(0)
+    table = torch.arange(1, n * width + 1, dtype=bt.dtype, device=bt.device)
+    return common.replace(block_table_tensor=table.view(n, width))
+
+
+@pytest.mark.parametrize("recover_state", [False, True])  # tetnic: prod runs True
 @pytest.mark.parametrize("num_speculative_tokens", [3, 15])
 def test_adaptive_verification_uses_device_query_boundaries(
     num_speculative_tokens: int,
+    recover_state: bool,
 ):
     """GDN keeps the CPU batch plan while executing the GPU's ragged plan."""
     builder = _create_gdn_builder(
         num_speculative_tokens=num_speculative_tokens,
         adaptive_verification=True,
+        recover_state=recover_state,
     )
     batch = BatchSpec(seq_lens=[80, 96, 112], query_lens=[3, 3, 3])
     common = _common_attn_metadata(builder, batch)
@@ -365,12 +566,14 @@ def test_adaptive_verification_uses_device_query_boundaries(
     assert meta.uniform_spec_sequence_length is None
 
 
-def test_adaptive_cudagraph_capture_uses_spec_decode_path():
+@pytest.mark.parametrize("recover_state", [False, True])  # tetnic: prod runs True
+def test_adaptive_cudagraph_capture_uses_spec_decode_path(recover_state: bool):
     """A varlen graph captured as one-token rows must replay multi-token rows."""
     builder = _create_gdn_builder(
         num_speculative_tokens=3,
         full_cuda_graph=True,
         adaptive_verification=True,
+        recover_state=recover_state,
     )
     # Varlen graph capture maximizes the request count, so a four-token graph
     # is captured as four one-token dummy rows. At replay it may instead hold

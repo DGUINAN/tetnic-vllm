@@ -363,6 +363,11 @@ def chunk_gated_delta_rule_fwd_h(
     # In fla, Q/K always have the same head number, so Hg is always equal to H.
     B, T, Hg, K, V = *k.shape, u.shape[-1]
     H = u.shape[-2]
+    if _sm70_chunk_h_usable(k, w, u, g, gk, initial_state, chunk_size, use_exp2):
+        return _sm70_chunk_h(
+            k, w, u, g, initial_state, output_final_state, save_new_value,
+            cu_seqlens, chunk_indices, chunk_offsets,
+        )
     BT = chunk_size
 
     if chunk_indices is None and cu_seqlens is not None:
@@ -415,3 +420,79 @@ def chunk_gated_delta_rule_fwd_h(
     else:
         chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](**args)
     return h, v_new, final_state
+
+
+# tetnic P1: the state-passing step on Volta tensor cores (CUDA WMMA,
+# csrc/gdn_chunk_sm70/chunk_h.cu). Triton emits no tensor-core code on sm_70.
+# VLLM_SM70_GDN_CHUNK_H=1 enables it; this Triton kernel stays the fallback
+# and the test oracle (tests/kernels/test_gdn_chunk_h_sm70.py).
+_SM70_CHUNK_H = None
+
+
+def _sm70_chunk_h_ext():
+    global _SM70_CHUNK_H
+    if _SM70_CHUNK_H is None:
+        import os
+
+        _SM70_CHUNK_H = False
+        if os.environ.get("VLLM_SM70_GDN_CHUNK_H", "0") == "1":
+            try:
+                import vllm._gdn_chunk_sm70_C as ext
+
+                _SM70_CHUNK_H = ext
+                from vllm.logger import init_logger
+
+                init_logger(__name__).info(
+                    "GDN chunk state passing on sm_70 tensor cores "
+                    "(vllm._gdn_chunk_sm70_C)"
+                )
+            except ImportError:
+                from vllm.logger import init_logger
+
+                init_logger(__name__).warning(
+                    "VLLM_SM70_GDN_CHUNK_H=1 but vllm._gdn_chunk_sm70_C is "
+                    "missing; using the Triton kernel"
+                )
+    return _SM70_CHUNK_H
+
+
+def _sm70_chunk_h_usable(k, w, u, g, gk, initial_state, chunk_size, use_exp2):
+    return (
+        _sm70_chunk_h_ext() is not False
+        and g is not None
+        and gk is None
+        and not use_exp2
+        and chunk_size == 64
+        and k.is_cuda
+        and k.shape[-1] == 128
+        and u.shape[-1] % 16 == 0
+        and k.dtype == w.dtype == u.dtype == torch.float16
+        and g.dtype == torch.float32
+        and (initial_state is None or initial_state.dtype in (torch.float32, torch.float16))
+        and torch.cuda.get_device_capability(k.device) == (7, 0)
+    )
+
+
+def _sm70_chunk_h(
+    k, w, u, g, initial_state, output_final_state, save_new_value,
+    cu_seqlens, chunk_indices, chunk_offsets,
+):
+    ext = _sm70_chunk_h_ext()
+    if cu_seqlens is not None:
+        if chunk_indices is None:
+            chunk_indices = prepare_chunk_indices(cu_seqlens, 64)
+        if chunk_offsets is None:
+            chunk_offsets = prepare_chunk_offsets(cu_seqlens, 64)
+        nt = len(chunk_indices)
+        cu = cu_seqlens.to(torch.int32)
+        co = chunk_offsets.to(torch.int32)
+    else:
+        nt = k.shape[0] * triton.cdiv(k.shape[1], 64)
+        cu = co = torch.empty(0, dtype=torch.int32, device=k.device)
+    empty = torch.empty(0, device=k.device)
+    h0 = initial_state.contiguous() if initial_state is not None else empty
+    h, v_new, ht = ext.chunk_h_fwd(
+        k.contiguous(), w.contiguous(), u.contiguous(), g.contiguous(), h0,
+        cu, co, nt, save_new_value, output_final_state,
+    )
+    return h, (v_new if save_new_value else None), (ht if output_final_state else None)

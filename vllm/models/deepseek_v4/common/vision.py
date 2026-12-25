@@ -52,6 +52,101 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 
+def build_packed_vit_metadata(
+    grids: list[list[int]] | list[tuple[int, int]],
+    *,
+    rope_dim: int,
+    rope_theta: float,
+    device: torch.device,
+    max_seqlen_override: int | None = None,
+    cached: bool = True,
+) -> dict[str, torch.Tensor]:
+    """Precompute packed-batch ViT metadata for `DeepseekV4ViT.forward_packed`.
+
+    Args:
+        grids: `[n_vit_h, n_vit_w]` per image, in packing order.
+        rope_dim: RoPE embedding dimension of the ViT.
+        rope_theta: RoPE base frequency of the ViT.
+        device: Device for the returned tensors (except `max_seqlen`,
+            which stays on the host).
+        max_seqlen_override: Worst-case value baked in at CUDA graph capture
+            (the attention wrapper reads `max_seqlen` on the host, so the
+            capture-time value becomes a graph constant).
+        cached: Use the shared `lru_cache` for RoPE tables. Capture-time
+            dummy grids pass `False` to avoid evicting real entries.
+
+    """
+    cos_sin = get_vision_cos_sin if cached else _compute_vision_cos_sin
+    cos_list: list[torch.Tensor] = []
+    sin_list: list[torch.Tensor] = []
+    cu_seqlens = [0]
+    max_seqlen = 0
+    for n_h, n_w in grids:
+        cos, sin = cos_sin(n_h, n_w, rope_dim, rope_theta)
+        cos_list.append(cos)
+        sin_list.append(sin)
+        n = n_h * n_w
+        cu_seqlens.append(cu_seqlens[-1] + n)
+        max_seqlen = max(max_seqlen, n)
+    if cos_list:
+        cos = async_tensor_h2d(torch.cat(cos_list), device)
+        sin = async_tensor_h2d(torch.cat(sin_list), device)
+    else:
+        cos = torch.zeros((0, 1, rope_dim), dtype=torch.float32, device=device)
+        sin = torch.zeros((0, 1, rope_dim), dtype=torch.float32, device=device)
+    if max_seqlen_override is not None:
+        max_seqlen = max_seqlen_override
+    return {
+        "vit_cos": cos,
+        "vit_sin": sin,
+        "cu_seqlens": async_tensor_h2d(cu_seqlens, device, dtype=torch.int32),
+        # Read on the host by the attention wrapper; keep on CPU.
+        "max_seqlen": torch.tensor(max_seqlen, dtype=torch.int32),
+    }
+
+
+def build_packed_merge_metadata(
+    grids: list[list[int]] | list[tuple[int, int]],
+    downsample_ratio: int,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> dict[str, torch.Tensor]:
+    """Gather indices/mask for `DeepseekV4Aligner.forward_packed`.
+
+    For each aligner output row, the `r x r` source patch rows in the
+    packed ViT output; positions past the image edge (the eager path pads
+    them with zeros) get mask 0 and a clamped in-range index.
+    """
+    r = downsample_ratio
+    idx_list: list[torch.Tensor] = []
+    mask_list: list[torch.Tensor] = []
+    offset = 0
+    for n_h, n_w in grids:
+        rows = -(-n_h // r)
+        cols = -(-n_w // r)
+        bi = torch.arange(rows).repeat_interleave(cols)
+        bj = torch.arange(cols).repeat(rows)
+        di = torch.arange(r).repeat_interleave(r)
+        dj = torch.arange(r).repeat(r)
+        hi = bi[:, None] * r + di[None, :]
+        wj = bj[:, None] * r + dj[None, :]
+        valid = (hi < n_h) & (wj < n_w)
+        idx = offset + hi.clamp(max=n_h - 1) * n_w + wj.clamp(max=n_w - 1)
+        idx_list.append(idx)
+        mask_list.append(valid)
+        offset += n_h * n_w
+    if idx_list:
+        merge_idx = async_tensor_h2d(torch.cat(idx_list), device)
+        merge_mask = async_tensor_h2d(
+            torch.cat(mask_list).unsqueeze(-1), device, dtype=dtype
+        )
+    else:
+        merge_idx = torch.zeros((0, r * r), dtype=torch.int64, device=device)
+        merge_mask = torch.zeros((0, r * r, 1), dtype=dtype, device=device)
+    return {"merge_idx": merge_idx, "merge_mask": merge_mask}
+
+
 def _compute_vision_cos_sin(
     n_h: int, n_w: int, dim: int, theta: float
 ) -> tuple[torch.Tensor, torch.Tensor]:

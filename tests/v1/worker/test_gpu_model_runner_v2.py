@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import contextlib
-from collections.abc import Generator
+from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import partial
 from types import SimpleNamespace
@@ -492,7 +492,7 @@ def test_append_block_ids_rejects_write_past_row_capacity():
 @contextlib.contextmanager
 def _no_dummy_loras(
     lora_config: LoRAConfig | None, remove_lora: bool = True
-) -> Generator[None]:
+) -> Iterator[None]:
     """No-op stand-in for LoRAModelRunnerMixin.maybe_setup_dummy_loras."""
     yield
 
@@ -675,7 +675,7 @@ def test_async_copy_to_np_does_not_alias_reused_buffer():
 def test_standalone_draft_kv_dtype_override(
     monkeypatch, draft_dtype, expected_dtype, data_parallel_index, draft_moe, draft_attn
 ):
-    @dataclass(slots=True)
+    @dataclass
     class Config:
         cache_config: CacheConfig
         parallel_config: ParallelConfig
@@ -699,14 +699,9 @@ def test_standalone_draft_kv_dtype_override(
         kv_cache_dtype=draft_dtype,
         moe_backend=draft_moe,
         attention_backend=draft_attn,
-        draft_enable_eplb=True,
-        resolved_draft_num_redundant_experts=None,
         draft_parallel_config=ParallelConfig(),
     )
     spec.apply_draft_overrides = partial(SpeculativeConfig.apply_draft_overrides, spec)
-    spec.apply_draft_eplb_overrides = partial(
-        SpeculativeConfig.apply_draft_eplb_overrides, spec
-    )
     speculator.speculative_config = spec
     get_model = Mock(return_value=object())
     monkeypatch.setattr(ar_module, "get_model", get_model)
@@ -793,3 +788,48 @@ def test_speculator_request_hooks(gpu_model_runner_for_requests):
     runner.finish_requests(scheduler_output)
 
     assert events == [("add", "a"), ("add", "b"), ("finished", "a")]
+
+
+def test_update_requests_applies_block_copies_without_replayssm_tensors(monkeypatch):
+    """tetnic (Marvin 12-15): upstream #65510 moved the ReplaySSM ring
+    trackers into the Mamba page and removed
+    GPUModelRunner.replayssm_block_copy_tensors; the copy-on-write path still
+    read it, so the first partial prefix-cache hit killed the engine core
+    ("no attribute 'replayssm_block_copy_tensors'"). The copies apply to the
+    KV caches alone, through the per-backing path first, as upstream does."""
+    import numpy as np
+
+    calls = []
+    monkeypatch.setattr(
+        model_runner_module,
+        "copy_kv_cache_blocks_by_backing",
+        lambda ctx, cfg, copies, *extra: calls.append(("by_backing", extra)) or False,
+    )
+    monkeypatch.setattr(
+        model_runner_module,
+        "copy_kv_cache_blocks_inplace",
+        lambda tensors, n, copies: calls.append(("inplace", list(tensors), n)),
+    )
+    kv = [torch.zeros(1)]
+    runner = SimpleNamespace(
+        req_states=SimpleNamespace(
+            num_computed_tokens_np=np.zeros(1, dtype=np.int32),
+            req_id_to_index={},
+            prefill_len=SimpleNamespace(np=np.zeros(1, dtype=np.int32)),
+            num_computed_prefill_tokens=np.zeros(1, dtype=np.int32),
+        ),
+        kv_block_zeroer=None,
+        kv_caches=kv,
+        kv_cache_config=SimpleNamespace(num_blocks=8),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    out = SimpleNamespace(
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=[], num_computed_tokens=[], new_block_ids=[]
+        ),
+        new_block_ids_to_zero_by_group=None,
+        new_block_ids_to_zero=None,
+        kv_cache_block_copies=[SimpleNamespace(src_block_id=1, dst_block_id=2)],
+    )
+    model_runner_module.GPUModelRunner.update_requests(runner, out)
+    assert calls == [("by_backing", ()), ("inplace", kv, 8)]

@@ -692,6 +692,59 @@ class CpuPlatform(Platform):
     def num_compute_units(cls, device_id: int = 0) -> int:
         return torch.get_num_threads()
 
+    @staticmethod
+    def resolve_kernel_tier() -> tuple[str, str]:
+        """Resolve the CPU kernel library tier from VLLM_CPU_KERNEL_TIER.
+
+        Returns (tier, why) with tier in ``avx512``, ``avx2`` or ``base``.
+        With the default ``auto`` (or the variable unset) the tier follows
+        the detected CPU flags exactly as before: AVX512, else AVX2, else
+        the x86-64 baseline. A forced tier is refused at startup when the
+        CPU lacks its flag layer (clear error, never a SIGILL later).
+        """
+        knob = envs.VLLM_CPU_KERNEL_TIER
+        if knob == "auto":
+            if torch.cpu._is_avx512_supported():
+                if torch.cpu._is_avx512_bf16_supported():
+                    return "avx512", "auto: AVX512 + AVX512_BF16 detected"
+                return "avx512", "auto: AVX512 detected"
+            if torch.cpu._is_avx2_supported():
+                return "avx2", "auto: AVX2 detected"
+            return "base", "auto: no AVX2 (x86-64 baseline)"
+        if knob == "avx512" and not torch.cpu._is_avx512_supported():
+            raise RuntimeError(
+                "VLLM_CPU_KERNEL_TIER=avx512 but this CPU has no AVX512 "
+                "support (torch.cpu._is_avx512_supported() is False). "
+                "Use VLLM_CPU_KERNEL_TIER=auto, avx2, or base instead."
+            )
+        if knob == "avx2" and not torch.cpu._is_avx2_supported():
+            raise RuntimeError(
+                "VLLM_CPU_KERNEL_TIER=avx2 but this CPU has no AVX2 "
+                "support (torch.cpu._is_avx2_supported() is False). "
+                "Use VLLM_CPU_KERNEL_TIER=auto or base instead."
+            )
+        if knob in ("avx512", "avx2", "base"):
+            return knob, "forced by VLLM_CPU_KERNEL_TIER"
+        raise ValueError(
+            "VLLM_CPU_KERNEL_TIER must be one of auto, avx512, avx2, base "
+            f"(got {knob!r})"
+        )
+
+    @staticmethod
+    def kernel_module_for(tier: str) -> str:
+        """Map a resolved kernel tier to the vllm C kernel module for it.
+
+        The avx512 tier prefers the full ``vllm._C`` build when
+        AVX512_BF16 is available (same preference as the auto path).
+        """
+        if tier == "avx512":
+            if torch.cpu._is_avx512_bf16_supported():
+                return "vllm._C"
+            return "vllm._C_AVX512"
+        if tier == "avx2":
+            return "vllm._C_AVX2"
+        return "vllm._C_BASE"
+
     @classmethod
     def import_kernels(cls) -> None:
         # Note: The lib name is _C_AVX2/AVX512/SVE128/SVE256, but the module name is _C.
@@ -701,62 +754,26 @@ class CpuPlatform(Platform):
         # a solution.
         ignored_msg = "dynamic module does not define module export function"
         if Platform.get_cpu_architecture() in (CpuArchEnum.X86,):
-            if torch.cpu._is_avx512_supported():
-                if torch.cpu._is_avx512_bf16_supported():
-                    try:
-                        import vllm._C  # noqa: F401
-                    except ImportError as e:
-                        logger.warning_once(
-                            "Failed to import from vllm._C: %s", repr(e)
-                        )
-                else:
-                    try:
-                        import vllm._C_AVX512  # noqa: F401
-                    except ImportError as e:
-                        if ignored_msg not in e.msg:
-                            logger.warning_once(
-                                "Failed to import from vllm._C_AVX512: %s", repr(e)
-                            )
-            else:
-                try:
-                    import vllm._C_AVX2  # noqa: F401
-                except ImportError as e:
-                    if ignored_msg not in e.msg:
-                        logger.warning_once(
-                            "Failed to import from vllm._C_AVX2: %s", repr(e)
-                        )
-        elif (
-            Platform.get_cpu_architecture() in (CpuArchEnum.ARM,)
-            and torch.cpu.get_capabilities().get("bf16", False)
-            and torch.cpu.get_capabilities().get("sve", False)
-        ):
-            if (
-                find_spec("vllm._C_SVE256") is not None
-                and torch.cpu.get_capabilities().get("sve_max_length", False) == 256
-            ):
-                try:
-                    import vllm._C_SVE256  # noqa: F401
-                except ImportError as e:
-                    if ignored_msg not in e.msg:
-                        logger.warning_once(
-                            "Failed to import from vllm._C_SVE256: %s", repr(e)
-                        )
-            elif (
-                find_spec("vllm._C_SVE128") is not None
-                and torch.cpu.get_capabilities().get("sve_max_length", False) == 128
-            ):
-                try:
-                    import vllm._C_SVE128  # noqa: F401
-                except ImportError as e:
-                    if ignored_msg not in e.msg:
-                        logger.warning_once(
-                            "Failed to import from vllm._C_SVE128: %s", repr(e)
-                        )
-            else:
-                try:
-                    import vllm._C  # noqa: F401
-                except ImportError as e:
-                    logger.warning_once("Failed to import from vllm._C: %s", repr(e))
+            # Note: The lib name is _C_AVX2/AVX512, but the module name is _C.
+            # This will cause a exception "dynamic module does define
+            # module export function". But the library is imported
+            # successfully. So ignore the exception for now, until we find
+            # a solution.
+            ignored_msg = "dynamic module does not define module export function"
+            tier, why = cls.resolve_kernel_tier()
+            module = cls.kernel_module_for(tier)
+            logger.info("CPU kernel tier: %s (%s)", tier, why)
+            try:
+                __import__(module)
+            except ImportError as e:
+                ignored = (
+                    module != "vllm._C"
+                    and ignored_msg in (getattr(e, "msg") or "")
+                )
+                if not ignored:
+                    logger.warning_once(
+                        "Failed to import from %s: %s", module, repr(e)
+                    )
         else:
             try:
                 import vllm._C  # noqa: F401

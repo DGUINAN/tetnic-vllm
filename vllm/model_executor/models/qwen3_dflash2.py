@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -8,19 +10,45 @@ from torch import nn
 from vllm.compilation.backends import set_model_tag
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
+from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 
+from .dflash_sm70 import (
+    DFLASH_SM70_WIDE_OUTPUT_SCALE,
+    DFlashSM70MLP,
+    DFlashSM70RMSNorm,
+)
 from .qwen3_dflash import (
     DFlashQwen3DecoderLayer,
     DFlashQwen3ForCausalLM,
     DFlashQwen3Model,
 )
 from .utils import maybe_prefix
+
+logger = init_logger(__name__)
+
+
+def _use_sm70_bf16_emulation(config) -> bool:
+    # From: 1Cat qwen3_dflash2.py _use_sm70_bf16_emulation
+    declared_dtype = getattr(config, "dtype", None)
+    if declared_dtype is None:
+        declared_dtype = getattr(config, "torch_dtype", None)
+    is_bf16 = declared_dtype is torch.bfloat16 or str(declared_dtype).lower() in {
+        "bfloat16",
+        "bf16",
+        "torch.bfloat16",
+    }
+    return (
+        is_bf16
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(70)
+    )
 
 
 @triton.jit
@@ -246,20 +274,36 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
             quant_config=quant_config,
             prefix=prefix,
         )
-        from vllm.v1.worker.gpu.spec_decode.dflash.config import (
-            DFlashSpeculatorConfig,
-        )
-
+        self.use_sm70_bf16_emulation = _use_sm70_bf16_emulation(config)
+        if self.use_sm70_bf16_emulation:
+            runtime_dtype = vllm_config.model_config.dtype
+            if runtime_dtype != torch.float16:
+                raise ValueError(
+                    "BF16 DFlash2 on SM70 requires FP16 runtime transport; "
+                    f"got runtime dtype {runtime_dtype}."
+                )
+            self.self_attn.output_input_scale = DFLASH_SM70_WIDE_OUTPUT_SCALE
+            self.mlp = DFlashSM70MLP(self.mlp)
+            self.input_layernorm = DFlashSM70RMSNorm(
+                config.hidden_size,
+                config.rms_norm_eps,
+                runtime_dtype,
+            )
+            self.post_attention_layernorm = DFlashSM70RMSNorm(
+                config.hidden_size,
+                config.rms_norm_eps,
+                runtime_dtype,
+            )
         draft_config = config.dflash_config
         speculative_config = vllm_config.speculative_config
         assert speculative_config is not None
-        speculator_config = speculative_config.speculator_config
-        assert isinstance(speculator_config, DFlashSpeculatorConfig)
         conv_args = dict(
             hidden_size=config.hidden_size,
             taps=int(draft_config["conv_kernel_size"]),
             group_size=int(draft_config["conv_group_size"]),
-            block_size=speculator_config.num_query_tokens,
+            # Query tokens per request: the bonus token plus the mask tokens.
+            block_size=int(os.getenv("VLLM_DFLASH_CONV_BLOCK", "0"))
+            or 1 + speculative_config.num_speculative_tokens,
             params_dtype=vllm_config.model_config.dtype,
             quant_config=quant_config,
         )
@@ -528,6 +572,26 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
             prefix=prefix,
         )
         draft_config = self.config.dflash_config
+        self.use_sm70_bf16_emulation = _use_sm70_bf16_emulation(self.config)
+        if self.use_sm70_bf16_emulation:
+            runtime_dtype = vllm_config.model_config.dtype
+            self.hidden_norm = DFlashSM70RMSNorm(
+                self.config.hidden_size,
+                self.config.rms_norm_eps,
+                runtime_dtype,
+                residual_scale=1.0,
+            )
+            self.norm = DFlashSM70RMSNorm(
+                self.config.hidden_size,
+                self.config.rms_norm_eps,
+                runtime_dtype,
+            )
+            logger.info_once(
+                "Using range-preserving BF16 DFlash2 arithmetic on SM70 "
+                "(FP32 residual, BF16 RNE, scaled FP16 projections)."
+            )
+            if hasattr(self, "_hidden_norm_weight"):
+                self._hidden_norm_weight = self.hidden_norm.weight.data
         self.input_embedding_scale = float(
             draft_config.get("input_embedding_scale", 1.0)
         )
@@ -567,6 +631,24 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     def compute_candidates(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.candidate_logits_processor.get_top_k_tokens(
-            self.lm_head, hidden_states, self.model.candidate_selector.top_k
+        # SM70 addition: TurboMind fp16 LM-head GEMM + torch.topk. Every other
+        # GPU keeps vLLM main's vocab-parallel top-k (quantized heads too).
+        if not (
+            current_platform.is_cuda() and current_platform.is_device_capability(70)
+        ):
+            return self.candidate_logits_processor.get_top_k_tokens(
+                self.lm_head, hidden_states, self.model.candidate_selector.top_k
+            )
+        from vllm.model_executor.layers.sm70_dflash2_topk import (
+            compute_dflash2_candidates,
+        )
+
+        draft_config = self.config.dflash_config
+        softcap = float(draft_config.get("final_logit_softcapping") or 0.0)
+        return compute_dflash2_candidates(
+            self.lm_head,
+            hidden_states,
+            self.model.candidate_selector.top_k,
+            output_multiplier=float(draft_config.get("output_multiplier", 1.0)),
+            soft_cap=softcap if softcap > 0 else None,
         )

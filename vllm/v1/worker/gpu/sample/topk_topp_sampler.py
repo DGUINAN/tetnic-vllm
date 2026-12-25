@@ -89,8 +89,8 @@ def flashinfer_sampler_supported() -> bool:
     JIT-compile for the current GPU/CUDA toolchain. Raises `RuntimeError` if
     the user explicitly opted in via the env var but FlashInfer is unavailable.
 
-    Assumes flashinfer is installed, as guaranteed by `requirements/cuda.txt`;
-    otherwise importing the FlashInfer backend below raises `ImportError`.
+    FlashInfer is optional on SM70 (FLASH_ATTN_V100). Empty lab install
+    has no ``flashinfer`` package; do not require it.
 
     Note: callers must additionally ensure `logprobs_mode` doesn't require
     post-top-k/top-p logits/logprobs for any request whose logprobs will be
@@ -104,7 +104,20 @@ def flashinfer_sampler_supported() -> bool:
             "VLLM_USE_FLASHINFER_SAMPLER=0."
         )
         return False
-    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+    try:
+        from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+    except ImportError as e:
+        if envs.is_set("VLLM_USE_FLASHINFER_SAMPLER"):
+            raise RuntimeError(
+                "FlashInfer top-p/top-k sampling unavailable: "
+                f"flashinfer not installed ({e}). "
+                "Unset VLLM_USE_FLASHINFER_SAMPLER=1."
+            ) from e
+        logger.warning_once(
+            "FlashInfer not installed; using vLLM sampler. "
+            "Set VLLM_USE_FLASHINFER_SAMPLER=0 to silence."
+        )
+        return False
 
     capability = current_platform.get_device_capability()
     assert capability is not None

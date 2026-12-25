@@ -430,11 +430,25 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         self.kv_caches = [
             cache for cache in kv_caches_dict.values() if cache.device == self.device
         ]
+        self._tetnic_kv_by_name = kv_caches_dict  # tetnic token-block API (read / write pages)
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
         if is_profiling:
             self.kv_connector = NO_OP_KV_CONNECTOR
         else:
             self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
+
+    # tetnic token-block API (IPC door page calls), same as the V2 GPU runner: vllm.v1.worker.tetnic_kv_pages.
+    # This runner does not subclass the V2 GPUModelRunner, so the calls are not inherited.
+    def tetnic_read_pages(self, group_blocks: list[list[int]]) -> dict:
+        """Raw KV pages of any group (attention blocks, recurrent states): see vllm.v1.worker.tetnic_kv_pages."""
+        from vllm.v1.worker import tetnic_kv_pages  # noqa: PLC0415
+
+        return tetnic_kv_pages.read_pages(self.kv_cache_config, self._tetnic_kv_by_name, group_blocks)
+
+    def tetnic_write_pages(self, group_blocks: list[list[int]], signature: str, payload: bytes) -> int:
+        from vllm.v1.worker import tetnic_kv_pages  # noqa: PLC0415
+
+        return tetnic_kv_pages.write_pages(self.kv_cache_config, self._tetnic_kv_by_name, group_blocks, signature, payload)
 
     def _init_kv_zero_meta(self) -> None:
         self.kv_block_zeroer = CPUKVBlockZeroer(

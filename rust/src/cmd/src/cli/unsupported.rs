@@ -255,6 +255,12 @@ pub struct EngineUnsupportedArgs {
     )]
     pub enable_prompt_embeds: Option<Unsupported>,
 
+    /// The token to use as HTTP bearer authorization for remote files. If
+    /// `True`, will use the token generated when running `hf auth login`
+    /// (stored in `~/.cache/huggingface/token`).
+    #[arg(long, default_missing_value = "true", num_args = 0..=1)]
+    pub hf_token: Option<Unsupported>,
+
     /// IOProcessor plugin name to load at model startup
     #[arg(long)]
     pub io_processor_plugin: Option<Unsupported>,

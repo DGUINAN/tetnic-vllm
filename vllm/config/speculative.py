@@ -540,13 +540,24 @@ class SpeculativeConfig:
     If `None`, use the value from the draft model's Hugging Face config."""
 
     # Advanced control
-    draft_lm_head_quantization: QuantSpec | None = None
-    """Online quantization of the drafter's copy of a target lm_head it shares
-    (EAGLE, MTP and DeepSeek-V4/V4.1 DSpark), or, as "fp8" only, of the Muse
-    Spark DSpark drafter's own heads on ROCm and the single_forward and
-    double_forward draft heads. Takes an lm_head spec, or "fp8" for
-    `fp8_per_channel` and "nvfp4" for `nvfp4_weight_only`;
-    `quantization_config.draft_lm_head` sets it. The target verifies with its
+    disable_eagle_block_drop: bool = False
+    """Disable dropping the trailing prefix-cache block for EAGLE-like
+    speculative methods. This is an experimental option for measuring the
+    acceptance-rate impact of reusing that block. It does not disable the
+    speculative drafter itself."""
+    disable_lookahead_block_hashes: bool = False
+    """Disable lookahead block hashes for EAGLE-like speculative methods and
+    fall back to dropping the trailing prefix-cache block. Lookahead hashes
+    also cover the tokens the drafter reads after each block, so engines
+    sharing a KV store and external consumers of KV cache events must use the
+    same setting."""
+    draft_lm_head_quantization: Literal["fp8", "nvfp4"] | None = None
+    """Quantize the drafter's copy of a target lm_head it shares (EAGLE, MTP
+    and DeepSeek-V4/V4.1 DSpark), or, with "fp8", the Muse Spark DSpark
+    drafter's own lm_head and Markov head on ROCm or the single_forward and
+    double_forward draft heads. "fp8" uses per-row weight and per-token
+    activation scales on the platform's FP8 linear kernel; "nvfp4" is
+    weight-only on the platform's W4A16 kernel. The target verifies with its
     own head, so only the acceptance length can change."""
     target_lm_head_quantization: Literal["fp8"] | None = None
     """Compute the target's logits on the quantized lm_head copy that
@@ -785,6 +796,8 @@ class SpeculativeConfig:
             "revision",
             "code_revision",
             "index_share_for_mtp_iteration",
+            "disable_eagle_block_drop",
+            "disable_lookahead_block_hashes",
             "draft_lm_head_quantization",
             "target_lm_head_quantization",
             "use_local_argmax_reduction",
@@ -2210,8 +2223,83 @@ class SpeculativeConfig:
         """
         return self.speculator_config.max_num_new_slots_for_drafting
 
+    def use_gemma4_mtp(self) -> bool:
+        return (
+            self.method == "mtp"
+            and self.draft_model_config is not None
+            and getattr(self.draft_model_config.hf_config, "model_type", None)
+            == "gemma4_mtp"
+        )
+
+    def use_eagle(self) -> bool:
+        # NOTE: This method is usually a stand-in for "speculative decoding using
+        # target model hidden states"
+        # TODO(ben): Refactor this so the naming is clearer
+        return self.method in ("eagle", "eagle3", "mtp", "dflash", "dspark")
+
+    def drafter_trailing_block_volatile(self) -> bool:
+        """Whether the drafter makes the last matched block of a prefix hit
+        unusable, so the hit must give it back for recompute.
+
+        EAGLE, EAGLE3 and MTP draft position p from the target hidden state at
+        p-1 (not cached) and, for multi-module MTP, from draft KVs that depend
+        on tokens past the hit (not covered by the block hash). DFlash and
+        DSpark project the draft K/V at p from the target hidden state at p
+        alone (``precompute_and_store_context_kv``), which the block already
+        holds, and the target recomputes every position past the hit (upstream
+        #54163 reached the same verdict for both).
+        """
+        return self.use_eagle() and not (
+            self.use_dflash() or self.use_dspark() or self.use_gemma4_mtp()
+        )
+
+    def needs_eagle_block_drop(self) -> bool:
+        """Upstream name for :meth:`drafter_trailing_block_volatile`."""
+        return self.drafter_trailing_block_volatile()
+    def use_eagle_block_drop(self) -> bool:
+        """Whether volatile trailing cache blocks should be discarded.
+
+        Decided once from the drafter; every consumer (scheduler lookup in the
+        C++ core, host tier, Mamba checkpoint placement, KV connectors) reads
+        this, so they cannot disagree. ``VLLM_SPEC_BLOCK_DROP`` overrides:
+        auto (default) = the drafter's property, 1 = always drop, 0 = never.
+        ``disable_eagle_block_drop`` still forces it off.
+        """
+        if not self.use_eagle() or self.disable_eagle_block_drop:
+            return False
+        mode = os.environ.get("VLLM_SPEC_BLOCK_DROP", "auto").strip().lower()
+        if mode == "auto":
+            return self.drafter_trailing_block_volatile()
+        if mode in ("0", "1"):
+            return mode == "1"
+        raise ValueError(
+            f"VLLM_SPEC_BLOCK_DROP={mode!r}: expected one of auto, 0, 1"
+        )
+
+    def use_dflash(self) -> bool:
+        return self.method == "dflash"
+
     def use_dspark(self) -> bool:
         return self.method == "dspark"
+
+    def uses_draft_model(self) -> bool:
+        return self.method == "draft_model"
+
+    def uses_draft_kv_cache(self) -> bool:
+        return (
+            self.use_eagle()
+            or self.uses_draft_model()
+            or self.uses_extract_hidden_states()
+        )
+
+    def uses_extract_hidden_states(self) -> bool:
+        return self.method == "extract_hidden_states"
+
+    def use_ngram_gpu(self) -> bool:
+        return self.method == "ngram_gpu"
+
+    def use_ngram(self) -> bool:
+        return self.method in ("ngram", "ngram_gpu")
 
     def uses_dynamic_speculative_decoding(self) -> bool:
         return self.num_speculative_tokens_per_batch_size is not None

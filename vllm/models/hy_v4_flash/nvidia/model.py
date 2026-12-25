@@ -39,6 +39,19 @@ def validate_platform() -> None:
         raise NotImplementedError("HYV4 Flash requires NVIDIA CUDA")
 
 
+def validate_runtime(vllm_config: VllmConfig) -> None:
+    """Full runtime validation for HYV4 Flash (config + platform + dtype + feature gates)."""
+    config = vllm_config.model_config.hf_text_config
+    config.validate_flash_config()
+    config.verify_parallel_config(vllm_config.parallel_config)
+    if not current_platform.is_cuda():
+        raise NotImplementedError("HYV4 Flash requires NVIDIA CUDA")
+    if vllm_config.model_config.dtype != torch.bfloat16:
+        raise ValueError("HYV4 Flash requires bfloat16 compute")
+    if vllm_config.kv_transfer_config is not None or vllm_config.lora_config is not None:
+        raise ValueError("HYV4 Flash does not support KV transfer or LoRA")
+
+
 class HYV4FlashDecoderLayer(HYV4DecoderLayer):
     def __init__(
         self,

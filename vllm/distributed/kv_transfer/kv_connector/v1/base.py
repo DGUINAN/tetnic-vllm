@@ -256,6 +256,17 @@ class KVConnectorBase_V1(ABC):
         return KVCacheAccess.IN_PROCESS
 
     @property
+    def external_hit_reprefill_tokens(self) -> int:
+        """Tokens an external hit stops short of the prompt end.
+
+        A connector that cannot restore some prefix-cacheable group (e.g. a
+        draft window on its own pool) caps hits this far short so the tail is
+        re-prefilled and rebuilds that group. Recurrent groups then need a
+        state exactly where such a capped hit ends. Defaults to 0.
+        """
+        return 0
+
+    @property
     def requires_kv_delivery(self) -> bool:
         """Whether this connector hands off KV that must be reliably delivered.
 
@@ -861,6 +872,27 @@ class KVConnectorBase_V1(ABC):
         and the request's blocks must remain alive until `get_finished()`.
         """
         return False
+
+    def wants_preempt_state(self) -> bool:
+        """Whether ``request_preempted`` should get the Mamba states a
+        preempted request resumes from (getting them hashes the state block
+        on the GPU)."""
+        return False
+
+    def request_preempted(
+        self,
+        request: "Request",
+        block_ids: tuple[list[int], ...],
+        state_offloads: list[tuple[int, int, int]],
+    ) -> None:
+        """Called when a running request is preempted, before its blocks are
+        freed. ``block_ids`` cover its computed tokens; ``state_offloads``
+        are ``(group_id, block_id, boundary_tokens)`` Mamba states it would
+        resume from. A connector may keep blocks alive past the free with
+        pool refs (released when its transfer completes) and should then
+        report ``has_pending_block_frees()``.
+        """
+        return
 
     def take_events(self) -> Iterable["KVCacheEvent"]:
         """Take the KV cache events from the connector.

@@ -185,6 +185,19 @@ def chunk_fwd_o(
     else:
         o = torch.empty_like(v)
 
+    if _sm70_chunk_o_usable(q, k, v, h, g, BT):
+        ext = _sm70_chunk_o_ext()
+        empty = torch.empty(0, dtype=torch.int32, device=q.device)
+        ext.chunk_o_fwd(
+            q.contiguous(), k.contiguous(), v.contiguous(), h.contiguous(),
+            g.contiguous(), o,
+            cu_seqlens.to(torch.int32) if cu_seqlens is not None else empty,
+            chunk_indices.to(torch.int32).contiguous()
+            if cu_seqlens is not None else empty,
+            float(scale),
+        )
+        return o
+
     args = dict(
         q=q,
         k=k,
@@ -214,3 +227,41 @@ def chunk_fwd_o(
 
     chunk_fwd_kernel_o[grid](**args)
     return o
+
+
+# tetnic: the output step on Volta tensor cores (CUDA WMMA,
+# csrc/gdn_chunk_sm70/chunk_h.cu chunk_o_kernel); Triton emits no tensor-core
+# code on sm_70. VLLM_SM70_GDN_CHUNK_O=1 enables it; this Triton kernel stays
+# the fallback and the test oracle (tests/kernels/test_gdn_chunk_h_sm70.py).
+_SM70_CHUNK_O = None
+
+
+def _sm70_chunk_o_ext():
+    global _SM70_CHUNK_O
+    if _SM70_CHUNK_O is None:
+        import os
+
+        _SM70_CHUNK_O = False
+        if os.environ.get("VLLM_SM70_GDN_CHUNK_O", "0") == "1":
+            try:
+                import vllm._gdn_chunk_sm70_C as ext
+
+                if hasattr(ext, "chunk_o_fwd"):
+                    _SM70_CHUNK_O = ext
+            except ImportError:
+                pass
+    return _SM70_CHUNK_O
+
+
+def _sm70_chunk_o_usable(q, k, v, h, g, BT):
+    return (
+        _sm70_chunk_o_ext() is not False
+        and g is not None
+        and BT == 64
+        and q.is_cuda
+        and q.shape[-1] == 128
+        and v.shape[-1] % 64 == 0
+        and q.dtype == k.dtype == v.dtype == h.dtype == torch.float16
+        and g.dtype == torch.float32
+        and torch.cuda.get_device_capability(q.device) == (7, 0)
+    )

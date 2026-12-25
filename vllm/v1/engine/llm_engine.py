@@ -255,6 +255,7 @@ class LLMEngine:
         trace_headers: Mapping[str, str] | None = None,
         priority: int = 0,
         session_id: str | None = None,
+        access_key_id: str | None = None,
         prompt_text: str | None = None,
         kv_hints: KvHintsEnvelope | None = None,
     ) -> str:
@@ -297,6 +298,7 @@ class LLMEngine:
                 trace_headers=trace_headers,
                 priority=priority,
                 session_id=session_id,
+                access_key_id=access_key_id,
                 kv_hints=kv_hints,
             )
             prompt_text, _, _ = extract_prompt_components(self.model_config, prompt)

@@ -632,6 +632,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 else await self._get_trace_headers(raw_request.headers)
             )
             session_id = self._get_session_id(request, raw_request)
+            access_key_id = self._get_access_key_id(request)
 
             if isinstance(sampling_params, BeamSearchParams):
                 generator = self.beam_search(
@@ -641,6 +642,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
                     lora_request=lora_request,
                     trace_headers=trace_headers,
                     session_id=session_id,
+                    access_key_id=access_key_id,
                     priority=self._get_priority(request, raw_request),
                     data_parallel_rank=data_parallel_rank,
                 )
@@ -654,6 +656,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
                     priority=self._get_priority(request, raw_request),
                     data_parallel_rank=data_parallel_rank,
                     session_id=session_id,
+                    access_key_id=access_key_id,
                 )
 
             generators.append(generator)

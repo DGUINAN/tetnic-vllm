@@ -7024,10 +7024,16 @@ def test_dcp_model_config_gqa_validation(
     ],
 )
 @pytest.mark.parametrize("retention_interval", [None, 0, 16, 64])
-def test_mamba_config_restricts_prefix_cache_retention_interval(
+def test_mamba_config_allows_prefix_cache_retention_interval(
     tmp_path, hf_cfg, retention_interval
 ):
-    """Mamba and hybrid Mamba configs reject non-zero retention intervals."""
+    """Tetnic live semantics: Mamba configs accept positive retention
+    intervals at VllmConfig level (the live engine runs 1648; one state
+    per interval-sized segment, validated by the coordinator's
+    multiple-of-scheduler_block_size rule where the kv_cache_config is
+    known). The 1219 merge's VllmConfig-level 0/None-only rejection is
+    not on the live line and is dropped. (The merge's test pinned that
+    rejection; updated per the restored live check.)"""
     (tmp_path / "config.json").write_text(json.dumps(hf_cfg))
     model_config = ModelConfig(
         model=str(tmp_path),
@@ -7035,9 +7041,5 @@ def test_mamba_config_restricts_prefix_cache_retention_interval(
         max_model_len=512,
     )
     cache_config = CacheConfig(prefix_cache_retention_interval=retention_interval)
-    if retention_interval in (0, None):
-        cfg = VllmConfig(model_config=model_config, cache_config=cache_config)
-        assert cfg.cache_config.prefix_cache_retention_interval == retention_interval
-    else:
-        with pytest.raises(ValueError, match="must be 0 or None"):
-            VllmConfig(model_config=model_config, cache_config=cache_config)
+    cfg = VllmConfig(model_config=model_config, cache_config=cache_config)
+    assert cfg.cache_config.prefix_cache_retention_interval == retention_interval

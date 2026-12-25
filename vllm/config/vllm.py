@@ -106,6 +106,11 @@ _QWEN3_5_ARCHITECTURES = frozenset(
     }
 )
 
+# KV connectors that move KV only by CUDA copies between device virtual addresses
+# and their own host buffers: safe with expandable_segments (see
+# _verify_kv_connector_alloc_conf's comment).
+_VA_COPY_CONNECTORS = frozenset({"SimpleCPUOffloadConnector"})
+
 _QWEN4_EXP_ARCHITECTURES = frozenset(
     {
         "Qwen4ExpForCausalLM",
@@ -137,7 +142,6 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "HYV4FlashForCausalLM",
         "HYV4FlashVLForConditionalGeneration",
         "HYV4MTPModel",
-        "HYV4DFlyModel",
         "InklingForCausalLM",
         "InklingForConditionalGeneration",
         "Inkling2ForConditionalGeneration",
@@ -163,6 +167,30 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
 
 
 @lru_cache
+def qwen3_5_uses_nvidia_impl() -> bool:
+    """Whether Qwen3.5 runs the NVIDIA rewrite (``vllm/models/qwen3_5/nvidia``).
+
+    tetnic knob ``VLLM_QWEN3_5_IMPL`` = auto | nvidia | legacy (default auto).
+    The rewrite calls flashinfer kernels directly and targets SM80+; auto
+    keeps older GPUs (V100/SM70, no flashinfer) on the previous
+    implementation in ``vllm/model_executor/models/`` (tetnic's SM70 changes,
+    torch.compile + piecewise graphs). The model dispatch and the breakable
+    CUDA graph default both follow this one decision.
+    """
+    import os
+
+    choice = os.environ.get("VLLM_QWEN3_5_IMPL", "auto").lower()
+    if choice not in ("auto", "nvidia", "legacy"):
+        raise ValueError(f"VLLM_QWEN3_5_IMPL={choice!r}: use auto, nvidia or legacy")
+    if not current_platform.is_cuda() or choice == "legacy":
+        return False
+    if choice == "nvidia":
+        return True
+    from vllm.utils.flashinfer import has_flashinfer
+
+    return current_platform.has_device_capability(80) and has_flashinfer()
+
+
 def default_breakable_cudagraph_architectures() -> frozenset[str]:
     """Architectures defaulting to breakable CUDA graphs on this platform."""
     if current_platform.is_rocm():
@@ -194,9 +222,9 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
             | _QWEN3_5_ARCHITECTURES
             | _QWEN4_EXP_ARCHITECTURES
         )
-    if current_platform.is_cuda():
-        # Qwen3.5 migrates to breakable CUDA graphs on NVIDIA and ROCm;
-        # other platforms keep the torch.compile path.
+    if qwen3_5_uses_nvidia_impl():
+        # Qwen3.5 migrates to breakable CUDA graphs with the NVIDIA rewrite
+        # only; the previous implementation keeps the torch.compile path.
         return DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES | _QWEN3_5_ARCHITECTURES
     if current_platform.is_xpu():
         return DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES | _QWEN3_5_ARCHITECTURES
@@ -850,6 +878,11 @@ class VllmConfig:
         max_num_seqs = self.scheduler_config.max_num_seqs
         speculative_config = self.speculative_config
         num_new_sampled_tokens = decode_query_len - self.num_speculative_tokens
+        from vllm.v1.core.sched.spec_k import parse_levels
+
+        k_levels = parse_levels(self.num_speculative_tokens)
+        if k_levels and num_new_sampled_tokens > 0:
+            return {k + num_new_sampled_tokens: max_num_seqs for k in k_levels}
         if (
             speculative_config is None
             or not speculative_config.uses_dynamic_speculative_decoding()
@@ -1548,6 +1581,14 @@ class VllmConfig:
             return
         if self.model_config is not None and (self.model_config.enable_cumem_allocator):
             return
+        # tetnic: the host tier (SimpleCPUOffloadConnector) registers no GPU
+        # memory with a NIC: it page-locks its own host buffers and copies by
+        # device virtual address (cuMemcpyBatchAsync). The KV cache tensors
+        # live for the whole engine, and expandable segments never move a live
+        # allocation, so the addresses it keeps stay valid. Turning on cumem
+        # instead OOMs the single-V100 DFlash2 build (2026-10-25).
+        if self.kv_transfer_config.kv_connector in _VA_COPY_CONNECTORS:
+            return
 
         raise ValueError(
             f"KV connector {self.kv_transfer_config.kv_connector} is "
@@ -1763,7 +1804,7 @@ class VllmConfig:
                 return
             self.engram_config = EngramConfig()
         self.engram_config.verify_model_config(model_config)
-        self.engram_config.resolve_dp_shared_memory(self.parallel_config, model_config)
+        self.engram_config.resolve_dp_shared_memory(self.parallel_config)
         self.engram_config.verify_parallel_config(self.parallel_config)
         if self.engram_config.peer_group_size and is_ple_engram_model(model_config):
             if self.parallel_config.use_ubatching:
@@ -4224,6 +4265,24 @@ class VllmConfig:
         if mamba_block_size_is_set and not self.cache_config.enable_prefix_caching:
             raise ValueError(
                 "--mamba-block-size can only be set with --enable-prefix-caching"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_gdn_recover_state(self) -> "VllmConfig":
+        if not self.cache_config.gdn_recover_state:
+            return self
+        if self.num_speculative_tokens <= 0:
+            raise ValueError("--gdn-recover-state requires speculative decoding")
+        if self.cache_config.mamba_cache_mode not in ("none", "align"):
+            raise ValueError(
+                "--gdn-recover-state supports only none and align Mamba cache modes"
+            )
+        flashqla = os.environ.get("VLLM_SM70_FLASHQLA_GDN", "0").strip().lower()
+        if flashqla not in ("0", "false", "no", "off", ""):
+            raise ValueError(
+                "--gdn-recover-state needs the Triton GDN spec path; set "
+                "VLLM_SM70_FLASHQLA_GDN=0"
             )
         return self
 

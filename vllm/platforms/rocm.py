@@ -654,6 +654,7 @@ class RocmPlatform(Platform):
         "auto_awq",
         "awq_marlin",  # will be overwritten with awq
         "gptq",
+        "moe_wna16",
         "auto_gptq",
         "fp8",
         "deepseek_v4_fp8",

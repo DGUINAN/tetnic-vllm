@@ -751,10 +751,9 @@ class DraftModelSpeculator(BaseSpeculator):
         # affect the output distribution after rejection sampling.
         self.temperature.copy_(temperature)
         self.seeds.copy_(seeds)
-        # idx_mapping == -1 marks a row the drafter must not act on: sampling
-        # skips it and compute_slot_mappings emits PAD. CUDA-graph padded rows
-        # always get it; a dummy batch gets it for every row, since its arange
-        # idx_mapping names request-state slots with stale block tables.
+        # idx_mapping == -1: sampler skips the row; slot mapping emits PAD.
+        # CUDA-graph pad rows always get it. A dummy batch gets it for every
+        # row — its arange names request-state slots with stale block tables.
         if dummy_run:
             self.idx_mapping.fill_(-1)
         else:

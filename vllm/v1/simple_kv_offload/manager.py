@@ -3,10 +3,11 @@
 """Scheduler-side manager for SimpleCPUOffloadConnector."""
 
 import contextlib
+import os
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum, auto
-from itertools import chain, islice
+from itertools import chain
 from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
@@ -21,6 +22,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_pages import clip_cover_hit_counts, full_pages
 from vllm.v1.core.kv_cache_coordinator import (
     KVCacheCoordinator,
     get_kv_cache_coordinator,
@@ -46,16 +48,39 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import get_reusable_prefix_length
 from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.simple_kv_offload.dest_map import map_external_hits_to_dest
+from vllm.v1.simple_kv_offload.host_settings import host_tier_settings
+from vllm.v1.simple_kv_offload.tier_pools import (
+    TierPools,
+    backing_bases,
+    backing_num_blocks,
+    host_blocks_per_backing,
+    transfer_backings,
+)
+from vllm.v1.simple_kv_offload.store_admit import (
+    ALREADY_CACHED as ADMIT_ALREADY,
+    IN_FLIGHT as ADMIT_IN_FLIGHT,
+    NOT_HASHED as ADMIT_NOT_HASHED,
+    NULL_BLOCK as ADMIT_NULL,
+    READY as ADMIT_READY,
+    admit_store,
+)
+from vllm.v1.simple_kv_offload.transfer_table import (
+    NO_EVENT,
+    CoreTransferTable,
+    PyTransferTable,
+    make_transfer_table,
+)
 from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadMetadata,
     SimpleCPUOffloadWorkerMetadata,
 )
+from vllm.v1.simple_kv_offload.sizing import gpu_total_bytes, num_offload_blocks
 from vllm.v1.simple_kv_offload.metrics import (
     OUTCOME_TO_FIELD,
     MetricName,
     SimpleCPUOffloadStats,
 )
-from vllm.v1.simple_kv_offload.sizing import num_offload_blocks
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -64,14 +89,16 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+# Lab debug (2026-10-05): S5d snapshot stage/register + resume lookup trace.
+_S5D_DEBUG = os.environ.get("TETNIC_S5D_DEBUG", "0") == "1"
 
 
-@dataclass(slots=True)
+@dataclass
 class BlockStoreMeta:
     """Per-block metadata snapshot for BlockStored event emission.
 
-    Captured at store-prep time (when the Request is available) and carried
-    through TransferMeta to async completion, where the Request is gone.
+    Captured at store-prep time (when the Request is available) and kept per
+    store event until async completion, where the Request is gone.
     """
 
     token_ids: list[int]
@@ -83,31 +110,18 @@ class BlockStoreMeta:
     lookahead_token_ids: list[int] | None = None
 
 
-@dataclass(slots=True)
-class TransferMeta:
-    gpu_block_ids: list[int]
-    cpu_block_ids: list[int]
-    block_meta: list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None = None
-
-
-@dataclass(slots=True)
-class LoadRequestState:
-    request: "Request"
-    transfer_meta: TransferMeta
-    load_event: int | None = None
-    finished: bool = False
-
-
 # NOTE: This per-request state is only used in eager mode.
-@dataclass(slots=True)
+@dataclass
 class StoreRequestState:
     request: "Request"
     # Accumulated block IDs from scheduler_output via yield_req_data.
     block_ids: tuple[list[int], ...]
     # Per-group cursors tracking how many blocks have been stored/skipped.
     num_stored_blocks: list[int]
-    store_events: set[int] = field(default_factory=set)
-    finished: bool = False
+
+
+# (primary key, its token count, secondary keys) of a GPU block.
+_BlockKeys = tuple[BlockHashWithGroupId, int | None, tuple[BlockHashWithGroupId, ...]]
 
 
 class _StoreAdmission(Enum):
@@ -118,7 +132,7 @@ class _StoreAdmission(Enum):
     ALREADY_CACHED = auto()
 
 
-@dataclass(slots=True)
+@dataclass
 class BoundaryStoreStats:
     """Cumulative counters for boundary hand-off stores.
 
@@ -176,11 +190,50 @@ class SimpleCPUOffloadScheduler:
         assert self.block_size % self.hash_block_size == 0
         # Derive a CPU KVCacheConfig from the GPU config and build a coordinator
         assert kv_cache_config is not None
-        self.cpu_kv_cache_config = self._derive_cpu_config(
-            kv_cache_config, offload_capacity, num_cpu_blocks
+
+        # Transfers carry global block ids (``tier_pools``): base[backing] +
+        # pool id. Page-class pools without VLLM_KV_HOST_DRAFT keep the draft
+        # slab out of transfer (enable_kv_transfer=False); its window is then
+        # rebuilt by re-prefilling a tail after a host hit
+        # (``_rebuild_tail_tokens``). With the draft transferable every
+        # backing has a host pool and nothing is re-prefilled.
+        backings = {
+            getattr(t, "backing_id", 0) for t in kv_cache_config.kv_cache_tensors
+        }
+        self._multi_pool = len(backings) > 1
+        self._transfer_backings = transfer_backings(kv_cache_config)
+        if len(self._transfer_backings) > 1:
+            if num_cpu_blocks is not None:
+                raise ValueError(
+                    "num_cpu_blocks sizes one host pool; page-class pools with "
+                    "VLLM_KV_HOST_DRAFT=1 have one per backing"
+                )
+            self.cpu_kv_cache_config = self._derive_multi_backing_cpu_config(
+                kv_cache_config, offload_capacity, self._transfer_backings
+            )
+        else:
+            self.cpu_kv_cache_config = self._derive_cpu_config(
+                kv_cache_config,
+                offload_capacity,
+                self._transfer_backings[0],
+                num_cpu_blocks=num_cpu_blocks,
+            )
+        self._gpu_bases = backing_bases(kv_cache_config, self._transfer_backings)
+        self._rebuild_tail_tokens = (
+            self._draft_rebuild_tail_tokens(
+                vllm_config, kv_cache_config, scheduler_block_size
+            )
+            if self._multi_pool
+            else 0
         )
-        self.num_cpu_blocks = self.cpu_kv_cache_config.num_blocks
-        self.prefix_cacheable_group_ids = (
+        self.num_cpu_blocks = sum(
+            backing_num_blocks(self.cpu_kv_cache_config, b)
+            for b in self._transfer_backings
+        ) if len(self._transfer_backings) > 1 else self.cpu_kv_cache_config.num_blocks
+        # STORE/LOAD/lazy watermark only for groups that have prefix
+        # hashes. Scratch (kpool tail, QSA ring) has no hash; pairing
+        # it with attention blocks is dest[0] class.
+        self.prefix_cacheable_group_ids = frozenset(
             self.cpu_kv_cache_config.prefix_cacheable_group_ids
         )
         self.kv_event_medium = MEDIUM_STORAGE if disk_capacity_bytes > 0 else MEDIUM_CPU
@@ -207,36 +260,66 @@ class SimpleCPUOffloadScheduler:
             "disk" if disk_capacity_bytes > 0 else "cpu",
         )
 
+        spec_config = vllm_config.speculative_config
         num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
+        use_eagle_block_drop = (
+            spec_config is not None
+            and getattr(spec_config, "use_eagle_block_drop", bool)()
+            and not num_hash_lookahead_tokens
+        )
         self.cpu_coordinator: KVCacheCoordinator = get_kv_cache_coordinator(
             kv_cache_config=self.cpu_kv_cache_config,
             max_model_len=vllm_config.model_config.max_model_len,
             max_in_flight_tokens=vllm_config.max_in_flight_tokens,
+            use_eagle=use_eagle_block_drop,
             enable_caching=True,
             enable_kv_cache_events=self.enable_kv_cache_events,
             dcp_world_size=dcp_world_size,
+            pcp_world_size=1,
             scheduler_block_size=self.block_size,
             hash_block_size=self.hash_block_size,
+            allow_partial_hash_hits=not lazy_offload,
+            num_prefill_lookahead=vllm_config.num_prefill_lookahead_tokens,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
+        if self._multi_pool and len(self._transfer_backings) == 1:
+            # The CPU tier never stores non-transfer groups; they must not
+            # veto every hit.
+            self.cpu_coordinator.restrict_hit_lookup(
+                self.cpu_kv_cache_config.transfer_group_ids
+            )
         self.group_block_sizes = self.cpu_coordinator.group_block_sizes
         # FA group's own resolved block_size; divides scheduler_block_size (the
         # LCM) but is NOT assumed to equal it.
         self.fa_block_size: int = self.group_block_sizes[self.fa_gidx]
         assert self.block_size % self.fa_block_size == 0
         self.cpu_block_pool: BlockPool = self.cpu_coordinator.block_pool
-        # GPU block pool reference - bound after scheduler builds kv_cache_manager
+        cpu_pools = self.cpu_coordinator._block_pools
+        self.cpu_pools = TierPools(
+            {b: cpu_pools[b] for b in cpu_pools if b in self._transfer_backings}
+            if len(self._transfer_backings) > 1
+            else {self._transfer_backings[0]: self.cpu_block_pool},
+            self.cpu_coordinator._group_backings
+            if len(self._transfer_backings) > 1
+            else [self._transfer_backings[0]] * len(self.group_block_sizes),
+        )
+        if len(self._transfer_backings) > 1:
+            assert self.cpu_pools.base == backing_bases(
+                self.cpu_kv_cache_config, self._transfer_backings
+            ), "host pool ids must stack like the worker's host tensors"
+        # GPU pools - bound after scheduler builds kv_cache_manager
         self._gpu_block_pool: BlockPool | None = None
+        self.gpu_pools: TierPools | None = None
 
-        # Load metadata
-        self._reqs_to_load: dict[str, LoadRequestState] = {}
-        # Inverse map: load_event_idx -> req_ids. Keyed by load_event_idx because
-        # the worker reports completions by event index, not request id.
-        self._load_event_to_reqs: dict[int, list[str]] = {}
+        # Every transfer in flight and the pins that keep both ends alive
+        # (hit pins, loads, stores, T15 holds): ``transfer_table``. Built when
+        # the GPU pools are bound; VLLM_KV_HOST_CORE=1 selects the C++ table.
+        self.transfers: PyTransferTable | CoreTransferTable | None = None
+        self._world_size = vllm_config.parallel_config.world_size
 
         # Pending (cpu_hit_blocks, hit_length, num_computed_tokens) tuples from
-        # find_longest_cache_hit, kept pinned via touch() while awaiting
-        # update_state_after_alloc(). ``num_computed_tokens`` is the local
+        # find_longest_cache_hit, awaiting update_state_after_alloc(); the
+        # table pins the blocks meanwhile. ``num_computed_tokens`` is the local
         # prefix the hit was resolved against; the load path needs it to place
         # external blocks and must not re-derive it from block metadata.
         self._pending_cpu_hits: dict[
@@ -248,6 +331,11 @@ class SimpleCPUOffloadScheduler:
 
         # Store metadata
         self._lazy_mode = lazy_offload
+        if self._lazy_mode and len(self._transfer_backings) > 1:
+            raise ValueError(
+                "SimpleCPU lazy offload walks one GPU free queue; it does not "
+                "support several transferable backings (VLLM_KV_HOST_DRAFT=1)."
+            )
         if self._lazy_mode:
             self._target_free = self._estimate_lazy_target_blocks(
                 kv_cache_config,
@@ -256,32 +344,117 @@ class SimpleCPUOffloadScheduler:
             )
         else:
             self._target_free = 0
-        self._store_event_to_blocks: dict[int, TransferMeta] = {}
-        self._abandoned_store_event_to_blocks: dict[int, TransferMeta] = {}
-        # Eager mode only
+        # KV-event payloads of dispatched store events (index-parallel with the
+        # event's block ids), and of finish-time stores staged for the next one.
+        self._store_meta: dict[int, list[dict[BlockHashWithGroupId, BlockStoreMeta]]] = {}
+        self._finished_store_meta: list[dict[BlockHashWithGroupId, BlockStoreMeta]] = []
+        # Eager mode only: per-request positional store cursors (block
+        # selection stays here; the table only tracks what is in flight).
         self._reqs_to_store: dict[str, StoreRequestState] = {}
-        self._store_event_to_reqs: dict[int, list[str]] = {}
-        self._in_flight_store_gpu_blocks: set[int] = set()
-        self._pending_finished_stores: dict[str, TransferMeta] = {}
-        self._abandoned_reqs_to_load: dict[str, LoadRequestState] = {}
-
-        # Event counters
-        self._load_event_counter: int = 0
-        self._store_event_counter: int = 0
+        # Worker waits for in-flight transfers on preemption steps (knob).
+        self._preempt_flush = host_tier_settings().preempt_flush
+        # S5d: a preempted request's unstored pages and resume state go to
+        # host ("async": pinned until stored; "sync": copied before the
+        # forward). GPU ids whose async snapshot store is not done yet.
+        self._preempt_snapshot = (
+            "off" if self._lazy_mode else host_tier_settings().preempt_snapshot
+        )
+        self._preempt_pins: set[int] = set()
+        # Sync snapshots: keys/event payloads captured at staging, per event.
+        self._snapshot_staged_keys: list[_BlockKeys] = []
+        self._snapshot_staged_meta: list[dict[BlockHashWithGroupId, BlockStoreMeta]] = []
+        self._snapshot_keys: dict[int, list[_BlockKeys]] = {}
+        self.preempt_snapshot_blocks = 0
         self.boundary_store_stats = BoundaryStoreStats()
         # Interval stats state drained by get_stats()
         self._boundary_stats_snapshot = BoundaryStoreStats()
         self._interval_load_blocks_completed = 0
 
-        # For TP/PP: track partial store completions across steps.
-        # Events must be reported by all world_size workers before considered complete.
-        self._expected_worker_count = vllm_config.parallel_config.world_size
-        self._store_event_pending_counts: dict[int, int] = {}
+    @staticmethod
+    def _derive_multi_backing_cpu_config(
+        gpu_config: "KVCacheConfig",
+        cpu_capacity_bytes: int,
+        backings: list[int],
+    ) -> "KVCacheConfig":
+        """Host config with one pool per transferable backing (the draft slab
+        too): each tensor keeps its backing id and gets that backing's host
+        block count (``host_blocks_per_backing``), so the host coordinator
+        builds the same page classes as the GPU."""
+        from vllm.v1.kv_cache_interface import KVCacheTensor
+
+        per_backing = host_blocks_per_backing(
+            gpu_config,
+            cpu_capacity_bytes,
+            backings,
+            host_tier_settings().draft_fraction,
+        )
+        cpu_tensors = []
+        for t in gpu_config.kv_cache_tensors:
+            b = getattr(t, "backing_id", 0)
+            if t.host_resident or b not in per_backing:
+                continue
+            n_gpu = gpu_config.num_blocks_of(t)
+            cpu_tensors.append(
+                KVCacheTensor(
+                    size=t.size // n_gpu * per_backing[b],
+                    layers=list(t.layers),
+                    # Scheduler-side bookkeeping only (as in _derive_cpu_config):
+                    # the worker lays out its own host tensors.
+                    layer_stride=t.layer_stride,
+                    block_stride=t.block_stride,
+                    offset=t.offset,
+                    backing_id=b,
+                )
+            )
+        # Per-pool block counts live on the config (KVCacheConfig.num_blocks_of
+        # reads backing_num_blocks); KVCacheTensor has no num_blocks field, so
+        # the earlier per-tensor kwarg raised TypeError on this path (12-08 fix).
+        return replace(
+            gpu_config,
+            num_blocks=per_backing[backings[0]],
+            backing_num_blocks=dict(per_backing),
+            kv_cache_tensors=cpu_tensors,
+        )
+
+    @property
+    def rebuild_tail_tokens(self) -> int:
+        """Tokens a host hit leaves for re-prefill (see ``_draft_rebuild_tail_tokens``)."""
+        return self._rebuild_tail_tokens
+
+    @staticmethod
+    def _draft_rebuild_tail_tokens(
+        vllm_config: VllmConfig,
+        gpu_config: "KVCacheConfig",
+        scheduler_block_size: int,
+    ) -> int:
+        """Tokens a host hit must leave for re-prefill so non-transfer groups
+        (the draft window) are rebuilt on the accelerator. 0 when all
+        prefix-cacheable groups transfer."""
+        from vllm.v1.core.kv_cache_pages import need_pages
+
+        transfer = set(gpu_config.transfer_group_ids)
+        tail = 0
+        from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+
+        for gid, group in enumerate(gpu_config.kv_cache_groups):
+            if gid in transfer or group.host_resident or not group.prefix_cacheable:
+                continue
+            # 12-08 merge: specs no longer carry the policy (#61452); the window
+            # comes from the group's manager (reach = sliding_window - 1 + any
+            # extra retained tokens).
+            if issubclass(group.manager_cls, SlidingWindowManager):
+                pages = need_pages(group.sliding_window_reach, group.block_size) + 1
+                tail = max(tail, pages * group.block_size)
+            else:
+                # Not window-bounded: nothing short of a full recompute rebuilds it.
+                tail = max(tail, vllm_config.model_config.max_model_len)
+        return need_pages(tail, scheduler_block_size) * scheduler_block_size
 
     @staticmethod
     def _derive_cpu_config(
         gpu_config: "KVCacheConfig",
         cpu_capacity_bytes: int,
+        transfer_backing: int | None = None,
         num_cpu_blocks: int | None = None,
     ) -> "KVCacheConfig":
         """Derive the CPU block pool's KVCacheConfig from the GPU config: the
@@ -326,9 +499,50 @@ class SimpleCPUOffloadScheduler:
         return int(target * (1 + WATERMARK_RATIO))
 
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
-        """Bind GPU block pool so that we can touch blocks during stores.
-        Called by Scheduler after kv_cache_manager is ready."""
+        """Bind the (single) GPU transfer pool. Called by Scheduler after
+        kv_cache_manager is ready; page-class pools use ``bind_gpu_pools``."""
+        assert len(self._transfer_backings) == 1, (
+            "several transferable backings: bind the coordinator's pools"
+        )
         self._gpu_block_pool = gpu_block_pool
+        b = self._transfer_backings[0]
+        self.gpu_pools = TierPools({b: gpu_block_pool}, [b] * len(self.group_block_sizes))
+        self._bind_transfers()
+
+    def _bind_transfers(self) -> None:
+        assert self.gpu_pools is not None
+        assert self.transfers is None, "GPU pools bound twice"
+        self.transfers = make_transfer_table(
+            self.gpu_pools, self.cpu_pools, self._world_size, lazy=self._lazy_mode
+        )
+
+    @property
+    def _t(self) -> "PyTransferTable | CoreTransferTable":
+        assert self.transfers is not None, "GPU pools not bound"
+        return self.transfers
+
+    def bind_gpu_pools(self, gpu_coordinator) -> None:
+        """Bind every transferable backing's GPU pool from the coordinator."""
+        if len(self._transfer_backings) == 1:
+            self.bind_gpu_block_pool(gpu_coordinator.block_pool)
+            return
+        pools = gpu_coordinator._block_pools
+        self.gpu_pools = TierPools(
+            {b: pools[b] for b in self._transfer_backings},
+            gpu_coordinator._group_backings,
+        )
+        assert self.gpu_pools.base == self._gpu_bases, (
+            "GPU pool ids must stack like the worker's GPU regions"
+        )
+        self._gpu_block_pool = gpu_coordinator.block_pool
+        self._bind_transfers()
+
+    def _gpu_pool_block(self, gpu_block_id: int | None):
+        """GPU block of a global id; None for dummy idx=-1 / out of range."""
+        assert self.gpu_pools is not None
+        if not self.gpu_pools.valid(gpu_block_id):
+            return None
+        return self.gpu_pools.block(int(gpu_block_id))
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -338,8 +552,8 @@ class SimpleCPUOffloadScheduler:
         # update_state_after_alloc() consumes them. Any pin from an earlier
         # call on the same request (e.g. retry after a failed allocate_slots)
         # is dropped first.
-        if stale := self._pending_cpu_hits.pop(request.request_id, None):
-            self._free_pending_cpu_hit(stale)
+        self._pending_cpu_hits.pop(request.request_id, None)
+        self._t.release_hit(request.request_id)
         self._pending_local_hits.pop(request.request_id, None)
 
         if request.skip_reading_external_kv:
@@ -380,12 +594,42 @@ class SimpleCPUOffloadScheduler:
             return 0, False
         # Must recompute at least the last token, matching the logic in
         # kv_cache_manager.get_computed_blocks().
-        max_hit_len = request.num_tokens - 1 - num_computed_tokens
+        max_hit_len = (
+            request.num_tokens - 1 - num_computed_tokens - self._rebuild_tail_tokens
+        )
         if max_hit_len <= 0:
             return 0, False
         cpu_hit_blocks, hit_length, num_uncached = (
             self.cpu_coordinator.find_longest_cache_hit(remaining_hashes, max_hit_len)
         )
+        if _S5D_DEBUG and request.num_preemptions:
+            coord = self.cpu_coordinator
+            coord._s5d_trace = []
+            try:
+                _, py_len, _ = coord._find_longest_cache_hit_python(
+                    remaining_hashes, max_hit_len
+                )
+            finally:
+                trace, coord._s5d_trace = coord._s5d_trace, None
+            first = [
+                "".join(
+                    "H"
+                    if self.cpu_pools.pool_of_group(g).cached_block_hash_to_block.get_one_block(
+                        make_block_hash_with_group_id(h, g)
+                    )
+                    else "."
+                    for h in remaining_hashes[: min(len(remaining_hashes), 4 * self.block_size // self.hash_block_size)]
+                )
+                for g in range(len(self.cpu_kv_cache_config.kv_cache_groups))
+            ]
+            logger.warning(
+                "TETNIC_S5D_LOOKUP %s computed=%d tokens=%d preempts=%d bs=%d hbs=%d "
+                "hashes=%d max_hit=%d hit=%d py_hit=%d trace=%s presence=%s req_hashes=%s",
+                request.request_id, num_computed_tokens, request.num_tokens,
+                request.num_preemptions, self.block_size, self.hash_block_size,
+                len(remaining_hashes), max_hit_len, hit_length, py_len, trace, first,
+                [bytes(h).hex()[:16] for h in remaining_hashes[:3]],
+            )
         # Pin the junction where a sparse group cut the CPU hit, matching local
         # lookup so recomputation retains and offloads state at the fork point.
         junction = num_computed_tokens + hit_length + num_uncached
@@ -397,10 +641,17 @@ class SimpleCPUOffloadScheduler:
             request.shared_prefix_boundary = junction
 
         if hit_length > 0:
-            pin_blocks = [
-                blk for grp in cpu_hit_blocks for blk in grp if not blk.is_null
-            ]
-            self.cpu_block_pool.touch(pin_blocks)
+            self._t.pin_hit(
+                request.request_id,
+                [
+                    [
+                        self.cpu_pools.gid_of_group(g, blk.block_id)
+                        for blk in grp
+                        if not blk.is_null
+                    ]
+                    for g, grp in enumerate(cpu_hit_blocks)
+                ],
+            )
             self._pending_cpu_hits[request.request_id] = (
                 cpu_hit_blocks,
                 hit_length,
@@ -434,7 +685,17 @@ class SimpleCPUOffloadScheduler:
         if num_local_tokens := self._pending_local_hits.pop(req_id, None):
             # Eager CPU is inclusive: a GPU prefix hit also uses the CPU copy,
             # but eager stores skip it, so move it to the MRU end here.
-            self._requeue_cpu_prefix(request, num_local_tokens)
+            prefix_hit, _, _ = self.cpu_coordinator.find_longest_cache_hit(
+                request.block_hashes, num_local_tokens
+            )
+            prefix_gids = [
+                self.cpu_pools.gid_of_group(g, b.block_id)
+                for g, grp in enumerate(prefix_hit)
+                for b in grp
+                if not b.is_null
+            ]
+            self.cpu_pools.touch(prefix_gids)
+            self.cpu_pools.free(reversed(prefix_gids))
 
         # Pop the CPU hit cached by get_num_new_matched_tokens(). The
         # found blocks were pinned there to survive LRU eviction in the window
@@ -450,7 +711,7 @@ class SimpleCPUOffloadScheduler:
                     "a pending CPU hit; releasing the stale pin.",
                     req_id,
                 )
-                self._free_pending_cpu_hit(pending)
+                self._t.release_hit(req_id)
             return
 
         if pending is None:
@@ -480,117 +741,91 @@ class SimpleCPUOffloadScheduler:
         # The scheduler may have accepted fewer blocks than
         # get_num_new_matched_tokens() reported.
         # (e.g. due to token budget in test_partial_gpu_prefix_plus_cpu_load).
-        # Take only the leading N blocks per group matching num_external_tokens;
-        # the rest will be released along with the temp pin below.
-        cpu_hit_blocks: list[list[KVCacheBlock]] = []
+        # Cover T: need_pages, not full_pages. Fine-grained hits are
+        # hash-aligned, so a partial last FA page still occupies a dest slot.
+        # Hybrid T=32 / mamba 1568 → take 2 and 1, not 2 and 0.
+        # FA must actually have those pages (silent [:cdiv] was dest[0] class).
+        # Mamba may be short; null pads are structure (dest_map skips DMA).
+        allow_short = [
+            not issubclass(g.manager_cls, FullAttentionManager)
+            for g in self.cpu_kv_cache_config.kv_cache_groups
+        ]
+        takes = clip_cover_hit_counts(
+            num_external_tokens,
+            self.group_block_sizes,
+            [[blk.block_id for blk in cpu_hit_blocks_full[g]] for g in range(num_groups)],
+            allow_short,
+        )
+        cpu_hit_blocks = []
         for g in range(num_groups):
             if g not in self.prefix_cacheable_group_ids:
                 cpu_hit_blocks.append([])
                 continue
-            g_block_size = self.group_block_sizes[g]
-            n_take_g = cdiv(num_external_tokens, g_block_size)
-            cpu_hit_blocks.append(cpu_hit_blocks_full[g][:n_take_g])
+            cpu_hit_blocks.append(list(cpu_hit_blocks_full[g][: takes[g]]))
 
+        # First-fresh per group: dest[0:computed//page) is local GPU.
+        # Never DMA into that prefix. Null (mamba/SWA pad) is skipped. One
+        # pass per backing: pool ids become global ids (``tier_pools``).
+        assert self.gpu_pools is not None
         gpu_block_ids: list[int] = []
         cpu_block_ids: list[int] = []
-        cpu_blocks_to_touch: list[KVCacheBlock] = []
-
-        for g in range(num_groups):
-            cpu_blocks_g = cpu_hit_blocks[g]
-            n_ext_g = len(cpu_blocks_g)
-            if n_ext_g == 0:
+        for b in self._transfer_backings:
+            hits_b = [
+                cpu_hit_blocks[g] if self.cpu_pools.backing_of_group(g) == b else []
+                for g in range(num_groups)
+            ]
+            if not any(hits_b):
                 continue
+            gpu_b, cpu_b, _ = map_external_hits_to_dest(
+                num_computed_tokens,
+                self.group_block_sizes,
+                block_ids_by_group,
+                hits_b,
+            )
+            gpu_block_ids.extend(self.gpu_pools.gid(b, i) for i in gpu_b)
+            cpu_block_ids.extend(self.cpu_pools.gid(b, i) for i in cpu_b)
 
-            g_block_size = self.group_block_sizes[g]
-            gpu_ext_start = num_computed_tokens // g_block_size
-            group_gpu_ids = block_ids_by_group[g]
-
-            for i, cpu_blk in enumerate(cpu_blocks_g):
-                # Skip null blocks (e.g. sliding window or mamba padding).
-                if cpu_blk.is_null:
-                    continue
-                gpu_block_ids.append(group_gpu_ids[gpu_ext_start + i])
-                cpu_block_ids.append(cpu_blk.block_id)
-                cpu_blocks_to_touch.append(cpu_blk)
-
-        # Touch CPU blocks to prevent eviction during async load.
-        self.cpu_block_pool.touch(cpu_blocks_to_touch)
-        # Release the temporary pin held since get_num_new_matched_tokens().
-        self._free_pending_cpu_hit(pending)
-
-        # Touch GPU blocks to prevent freeing during async load
-        assert self._gpu_block_pool is not None
-        self._gpu_block_pool.touch(
-            [self._gpu_block_pool.blocks[bid] for bid in gpu_block_ids]
-        )
-
-        assert self._reqs_to_load.get(req_id) is None
-        self._reqs_to_load[req_id] = LoadRequestState(
-            request=request, transfer_meta=TransferMeta(gpu_block_ids, cpu_block_ids)
-        )
+        # Pins both ends for the async load and drops the hit pin held since
+        # get_num_new_matched_tokens().
+        self._t.open_load(req_id, gpu_block_ids, cpu_block_ids)
 
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,
     ) -> SimpleCPUOffloadMetadata:
-        # --- Stores ---
-        store_event = -1
-        store_gpu, store_cpu, store_req_ids, store_meta = self.prepare_store_specs(
-            scheduler_output
-        )
-        for transfer in self._pending_finished_stores.values():
-            store_gpu.extend(transfer.gpu_block_ids)
-            store_cpu.extend(transfer.cpu_block_ids)
-            if store_meta is not None:
-                assert transfer.block_meta is not None
-                store_meta.extend(transfer.block_meta)
-        store_req_ids.extend(self._pending_finished_stores)
-        self._pending_finished_stores.clear()
+        # --- Stores --- (this step's, then the finish-time ones staged since)
+        t = self._t
+        _, _, _, store_meta = self.prepare_store_specs(scheduler_output)
+        store_event, store_gpu, store_cpu = t.dispatch_stores()
+        finished_meta, self._finished_store_meta = self._finished_store_meta, []
+        if store_event != NO_EVENT and store_meta is not None:
+            store_meta.extend(finished_meta)
+            assert len(store_meta) == len(store_gpu)
+            self._store_meta[store_event] = store_meta
 
-        if store_gpu:
-            store_event = self._store_event_counter
-            self._store_event_counter += 1
-            self._store_event_to_blocks[store_event] = TransferMeta(
-                store_gpu, store_cpu, store_meta
-            )
-            if store_req_ids:  # For eager mode only, track req->blocks mapping
-                self._store_event_to_reqs[store_event] = store_req_ids
-                for req_id in store_req_ids:
-                    store_state = self._reqs_to_store.get(req_id)
-                    if store_state is not None:
-                        store_state.store_events.add(store_event)
+        snapshot_event, snapshot_gpu, snapshot_cpu = t.dispatch_snapshots()
+        if snapshot_event != NO_EVENT:
+            self._snapshot_keys[snapshot_event] = self._snapshot_staged_keys
+            if self.enable_kv_cache_events:
+                self._store_meta[snapshot_event] = self._snapshot_staged_meta
+        self._snapshot_staged_keys, self._snapshot_staged_meta = [], []
 
         # --- Loads ---
-        load_event = -1
-        load_gpu: list[int] = []
-        load_cpu: list[int] = []
-        load_req_ids: list[str] = []
-        for req_id, load_state in self._reqs_to_load.items():
-            if load_state.load_event is not None:
-                continue
-            assert load_state.transfer_meta is not None
-            load_gpu.extend(load_state.transfer_meta.gpu_block_ids)
-            load_cpu.extend(load_state.transfer_meta.cpu_block_ids)
-            load_req_ids.append(req_id)
-        if load_req_ids:
-            load_event = self._load_event_counter
-            self._load_event_counter += 1
-            for req_id in load_req_ids:
-                self._reqs_to_load[req_id].load_event = load_event
-            self._load_event_to_reqs[load_event] = load_req_ids
+        load_event, load_gpu, load_cpu, _ = t.dispatch_loads()
 
         result = SimpleCPUOffloadMetadata(
             load_event=load_event,
             load_gpu_blocks=load_gpu,
             load_cpu_blocks=load_cpu,
-            load_event_to_reqs={
-                event_idx: list(req_ids)
-                for event_idx, req_ids in self._load_event_to_reqs.items()
-            },
+            load_event_to_reqs=dict(t.load_events()),
             store_event=store_event,
             store_gpu_blocks=store_gpu,
             store_cpu_blocks=store_cpu,
-            need_flush=bool(scheduler_output.preempted_req_ids),
+            snapshot_event=snapshot_event,
+            snapshot_gpu_blocks=snapshot_gpu,
+            snapshot_cpu_blocks=snapshot_cpu,
+            need_flush=self._preempt_flush
+            and bool(scheduler_output.preempted_req_ids),
         )
         return result
 
@@ -631,26 +866,47 @@ class SimpleCPUOffloadScheduler:
         num_cpu_free = cpu_pool.get_num_free_blocks()
 
         gpu_ids: list[int] = []
+        cands = []
+        id_pool = gpu_pool._id_pool
+        if id_pool is not None:
+            # From the eviction head every time (upstream #65237): lazy stores
+            # return there, so a cursor would skip or revisit them.
+            walk_ids = id_pool.ids_after(-1, self._target_free)
+            cands = [gpu_pool.blocks[i] for i in walk_ids]
+        else:
+            for covered, node in enumerate(free_queue.iter_blocks_after(None)):
+                if covered >= self._target_free:
+                    break
+                cands.append(node)
 
-        for covered, node in enumerate(free_queue.iter_blocks_after(None)):
-            if covered >= self._target_free or len(gpu_ids) >= num_cpu_free:
-                break
+        if cands:
+            null_id = gpu_pool.null_block.block_id
+            already = []
+            for node in cands:
+                bhash = node.block_hash
+                already.append(
+                    1
+                    if bhash is not None
+                    and cpu_pool.cached_block_hash_to_block.get_one_block(bhash)
+                    is not None
+                    else 0
+                )
+            gpu_ids, _ = admit_store(
+                [n.block_id for n in cands],
+                [1 if n.is_null else 0 for n in cands],
+                [1 if n.block_hash is not None else 0 for n in cands],
+                already,
+                self._t.in_flight_ids(),
+                null_id,
+                num_cpu_free,
+                target_cover=len(cands),
+            )
 
-            bhash = node.block_hash
-
-            if (
-                bhash is not None
-                and not node.is_null
-                and cpu_pool.cached_block_hash_to_block.get_one_block(bhash) is None
-            ):
-                gpu_ids.append(node.block_id)
-
-        # Batch-allocate CPU blocks.
+        # Batch-allocate CPU blocks; staging pins the GPU sources.
         if gpu_ids:
             cpu_blocks = cpu_pool.get_new_blocks(len(gpu_ids))
             cpu_ids = [blk.block_id for blk in cpu_blocks]
-            # Touch GPU blocks to prevent eviction during async copy.
-            gpu_pool.touch([gpu_pool.blocks[bid] for bid in gpu_ids])
+            self._t.stage_store(gpu_ids, cpu_ids, False)
         else:
             cpu_ids = []
 
@@ -682,14 +938,15 @@ class SimpleCPUOffloadScheduler:
             [] if self.enable_kv_cache_events else None
         )
 
-        gpu_block_pool = self._gpu_block_pool
-        if gpu_block_pool is None:
+        gpu_pools = self.gpu_pools
+        if gpu_pools is None:
             return [], [], [], merged_block_meta
-        cpu_block_pool = self.cpu_block_pool
+        cpu_pools = self.cpu_pools
         num_groups = len(self.cpu_kv_cache_config.kv_cache_groups)
-        # Dedup against blocks already scheduled.
-        in_flight = self._in_flight_store_gpu_blocks
-        num_free = cpu_block_pool.get_num_free_blocks()
+        # Staging marks blocks in flight at once, so later candidates this
+        # step dedup against them (X5).
+        t = self._t
+        num_free = {b: cpu_pools.num_free(b) for b in self._transfer_backings}
 
         block_state = scheduler_output.kv_connector_block_state
         boundary_offloads = (
@@ -703,10 +960,8 @@ class SimpleCPUOffloadScheduler:
             # is giving up its blocks, which may already have been reallocated
             # to another request; reading them would publish unrelated KV under
             # a valid hash. Drop conservatively, as the mooncake store does.
-            store_state = self._reqs_to_store.get(req_id)
             if (
-                store_state is None
-                or store_state.finished
+                req_id not in self._reqs_to_store
                 or req_id in preempted_req_ids
                 or req_id in scheduler_output.finished_req_ids
             ):
@@ -716,10 +971,12 @@ class SimpleCPUOffloadScheduler:
             scheduled_for_req = False
             # ``boundary_tokens`` is not needed here: the cache key comes from
             # the handed-off block itself, not from the offered boundary.
-            for _, gpu_block_id, _ in entries:
+            for group_id, pool_block_id, _ in entries:
                 stats.published += 1
-                gpu_block = gpu_block_pool.blocks[gpu_block_id]
-                admission = self._classify_store_candidate(gpu_block)
+                backing = gpu_pools.backing_of_group(group_id)
+                gpu_block_id = gpu_pools.gid(backing, pool_block_id)
+                gpu_block = gpu_pools.block(gpu_block_id)
+                admission = self._classify_store_candidate(gpu_block, gpu_block_id)
                 if admission is _StoreAdmission.NULL_BLOCK:
                     stats.dropped_null_block += 1
                     continue
@@ -732,25 +989,24 @@ class SimpleCPUOffloadScheduler:
                 if admission is _StoreAdmission.ALREADY_CACHED:
                     stats.skipped_already_cached += 1
                     continue
-                if num_free <= 0:
+                if num_free[backing] <= 0:
                     stats.dropped_cpu_full += 1
                     logger.warning_once(
                         "SimpleCPU dropped a boundary-state handoff because "
                         "the CPU block pool is full; this boundary will not be retried."
                     )
                     continue
-                cpu_block = cpu_block_pool.get_new_blocks(1)[0]
+                cpu_block_id = cpu_pools.new_blocks(backing, 1)[0]
                 merged_gpu_block_ids.append(gpu_block_id)
-                merged_cpu_block_ids.append(cpu_block.block_id)
+                merged_cpu_block_ids.append(cpu_block_id)
                 if merged_block_meta is not None:
                     # Keep the metadata list index-parallel with the block ids.
                     # The hand-off block's own hashes are resolved at completion,
                     # so there is nothing to capture here; emit the event without
                     # a payload, as the size-mismatch fallback already does.
                     merged_block_meta.append({})
-                in_flight.add(gpu_block_id)
-                gpu_block_pool.touch([gpu_block])
-                num_free -= 1
+                t.stage_store([gpu_block_id], [cpu_block_id], False)
+                num_free[backing] -= 1
                 stats.stored += 1
                 scheduled_for_req = True
             if scheduled_for_req:
@@ -766,7 +1022,7 @@ class SimpleCPUOffloadScheduler:
 
         for req_id, block_id_groups, is_full_table in yield_req_data(scheduler_output):
             state = self._reqs_to_store.get(req_id)
-            if state is None or state.finished:
+            if state is None:
                 continue
 
             if is_full_table:
@@ -790,27 +1046,20 @@ class SimpleCPUOffloadScheduler:
                 self._select_eager_blocks_to_store(state, block_ids_by_group)
             )
 
-            # Batch allocate the CPU destinations.
-            n_to_alloc = len(gpu_block_ids)
-            if n_to_alloc > 0:
-                cpu_blocks_alloc = cpu_block_pool.get_new_blocks(n_to_alloc)
-                cpu_block_ids = [blk.block_id for blk in cpu_blocks_alloc]
-            else:
-                cpu_block_ids = []
+            # Batch allocate the CPU destinations, each from its backing's
+            # host pool, index-parallel with gpu_block_ids.
+            cpu_block_ids = self._alloc_cpu_pairs(gpu_block_ids)
+            for gid in gpu_block_ids:
+                num_free[gpu_pools.backing_of(gid)] -= 1
 
             if cpu_block_ids:
                 req_ids.append(req_id)
                 merged_gpu_block_ids.extend(gpu_block_ids)
                 merged_cpu_block_ids.extend(cpu_block_ids)
-                in_flight.update(gpu_block_ids)
+                t.stage_store(gpu_block_ids, cpu_block_ids, False)
                 if merged_block_meta is not None:
                     assert block_meta is not None
                     merged_block_meta.extend(block_meta)
-
-                # Touch GPU blocks to prevent freeing during async copy
-                gpu_block_pool.touch(
-                    [gpu_block_pool.blocks[bid] for bid in gpu_block_ids]
-                )
 
                 logger.debug(
                     "Request %s: Scheduling store of %d blocks to CPU (%d groups)",
@@ -834,8 +1083,8 @@ class SimpleCPUOffloadScheduler:
         """Return the GPU block still cached under this group's block hash."""
         if block_idx >= len(resolved_hashes):
             return None
-        assert self._gpu_block_pool is not None
-        blocks = self._gpu_block_pool.get_cached_block(
+        assert self.gpu_pools is not None
+        blocks = self.gpu_pools.pool_of_group(group_id).get_cached_block(
             resolved_hashes[block_idx], [group_id]
         )
         return blocks[0] if blocks else None
@@ -849,8 +1098,10 @@ class SimpleCPUOffloadScheduler:
         list[int],
         list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None,
     ]:
-        """Return confirmed eager blocks, cursor advances, and event metadata."""
-        assert self._gpu_block_pool is not None
+        """Return confirmed eager blocks (global ids), cursor advances, and
+        event metadata."""
+        gpu_pools = self.gpu_pools
+        assert gpu_pools is not None
         gpu_block_ids: list[int] = []
         advanced_per_group = [0] * len(self.cpu_kv_cache_config.kv_cache_groups)
         block_meta: list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None = (
@@ -858,34 +1109,75 @@ class SimpleCPUOffloadScheduler:
         )
         request = state.request
         confirmed_tokens = request.num_computed_tokens - request.num_output_placeholders
-        # Mimic the GPU KV cache manager's cacheable prefix.
-        cacheable_tokens = min(
-            self.cpu_coordinator.get_num_cacheable_tokens(confirmed_tokens),
-            len(request.block_hashes) * self.hash_block_size,
-        )
-        num_free = self.cpu_block_pool.get_num_free_blocks()
+        num_free = {b: self.cpu_pools.num_free(b) for b in self._transfer_backings}
+        taken = dict.fromkeys(self._transfer_backings, 0)
 
+        why = getattr(self, "_s5d_why", None)
         for g, group_gpu_ids in enumerate(block_ids_by_group):
             if g not in self.prefix_cacheable_group_ids:
+                if why is not None:
+                    why.append((g, "not_cacheable"))
                 continue
-            if len(gpu_block_ids) >= num_free:
-                break
+            backing = gpu_pools.backing_of_group(g)
+            if taken[backing] >= num_free[backing]:
+                if why is not None:
+                    why.append((g, "backing_full"))
+                continue
+            group_pool = gpu_pools.pool_of_group(g)
             group_manager = self.cpu_coordinator.single_type_managers[g]
             if not group_manager.has_positionally_stable_blocks:
+                if why is not None:
+                    why.append((g, "unstable"))
                 continue
             # FIXME (yifan): handle CPU cache eviction, where
             # num_stored_blocks can be stale and omit evicted blocks in
             # the middle of the request.
             group_size = self.group_block_sizes[g]
-            ready = min(len(group_gpu_ids), cacheable_tokens // group_size)
+            # STORE ready is prefix (full_pages), not cover. A partial last
+            # page is not hash-complete and must not be offloaded. The group's
+            # cacheable prefix mimics the GPU manager: it rounds to the
+            # granularity a lookup can land on and handles EAGLE's extra block
+            # and unfinalized tokens (vLLM #60071), which our own alignment
+            # here duplicated.
+            cacheable_tokens = self.cpu_coordinator.get_num_cacheable_tokens(
+                confirmed_tokens, g
+            )
+            cacheable_tokens = min(
+                cacheable_tokens, len(request.block_hashes) * self.hash_block_size
+            )
+            ready = min(len(group_gpu_ids), full_pages(cacheable_tokens, group_size))
             resolved_hashes = resolve_block_hashes(
                 request.block_hashes, self.hash_block_size, group_size
             )
             curr_mm_idx = 0
             secondary_mm_idx = 0
             start = state.num_stored_blocks[g]
+            n_gpu = len(group_pool.blocks)
+            if why is not None:
+                why.append((g, "scan", f"ids={list(group_gpu_ids)[:6]}", f"start={start}",
+                            f"ready={ready}", f"cacheable={cacheable_tokens}", f"gsize={group_size}"))
             for i, gpu_block_id in enumerate(group_gpu_ids[start:ready], start=start):
-                gpu_block = self._gpu_block_pool.blocks[gpu_block_id]
+                # Independent slabs / dummy idx=-1 are not indexes into the
+                # FA BlockPool. Abort used to IndexError here and kill EngineCore.
+                if (
+                    gpu_block_id is None
+                    or int(gpu_block_id) < 0
+                    or int(gpu_block_id) >= n_gpu
+                ):
+                    recovered = self._cached_gpu_block(resolved_hashes, i, g)
+                    if recovered is None:
+                        advanced_per_group[g] += 1
+                        continue
+                    gpu_block = recovered
+                    gpu_block_id = gpu_block.block_id
+                    if (
+                        gpu_block_id is None
+                        or int(gpu_block_id) < 0
+                        or int(gpu_block_id) >= n_gpu
+                    ):
+                        advanced_per_group[g] += 1
+                        continue
+                gpu_block = group_pool.blocks[int(gpu_block_id)]
                 if gpu_block.is_null:
                     # Sliding-window groups null pages that left the window
                     # before the connector sees the block table, but the
@@ -897,17 +1189,20 @@ class SimpleCPUOffloadScheduler:
                         continue
                     gpu_block = recovered
                     gpu_block_id = gpu_block.block_id
-                if (
-                    self._classify_store_candidate(gpu_block)
-                    is not _StoreAdmission.READY
-                ):
+                gid = gpu_pools.gid(backing, int(gpu_block_id))
+                adm = self._classify_store_candidate(gpu_block, gid)
+                if why is not None:
+                    why.append((g, i, int(gpu_block_id), str(adm),
+                                gpu_block.block_hash is not None, gpu_block.is_null))
+                if adm is not _StoreAdmission.READY:
                     advanced_per_group[g] += 1
                     continue
-                if len(gpu_block_ids) >= num_free:
+                if taken[backing] >= num_free[backing]:
                     break
                 primary_block_hash = gpu_block.block_hash
                 assert primary_block_hash is not None
-                gpu_block_ids.append(gpu_block_id)
+                gpu_block_ids.append(gid)
+                taken[backing] += 1
                 advanced_per_group[g] += 1
                 if block_meta is not None:
                     token_start = i * group_size
@@ -984,21 +1279,52 @@ class SimpleCPUOffloadScheduler:
 
         return gpu_block_ids, advanced_per_group, block_meta
 
-    def _classify_store_candidate(self, gpu_block: "KVCacheBlock") -> _StoreAdmission:
-        if gpu_block.is_null:
-            return _StoreAdmission.NULL_BLOCK
-        if gpu_block.block_hash is None:
-            return _StoreAdmission.NOT_HASHED
-        if gpu_block.block_id in self._in_flight_store_gpu_blocks:
-            return _StoreAdmission.IN_FLIGHT
-        if (
-            self.cpu_block_pool.cached_block_hash_to_block.get_one_block(
-                gpu_block.block_hash
-            )
+    def _classify_store_candidate(
+        self, gpu_block: "KVCacheBlock", gpu_gid: int
+    ) -> _StoreAdmission:
+        """``gpu_gid``: the block's global id (in-flight ids are global)."""
+        bhash = gpu_block.block_hash
+        already = (
+            bhash is not None
+            and self.cpu_pools.pool_of_group(get_group_id(bhash))
+            .cached_block_hash_to_block.get_one_block(bhash)
             is not None
-        ):
-            return _StoreAdmission.ALREADY_CACHED
-        return _StoreAdmission.READY
+        )
+        assert self.gpu_pools is not None
+        backing = self.gpu_pools.backing_of(gpu_gid)
+        null_id = self.gpu_pools.gid(
+            backing, self.gpu_pools.pools[backing].null_block.block_id
+        )
+        _, why = admit_store(
+            [gpu_gid],
+            [1 if gpu_block.is_null else 0],
+            [1 if bhash is not None else 0],
+            [1 if already else 0],
+            [gpu_gid] if self._t.in_flight(gpu_gid) else [],
+            null_id,
+            max_take=1,
+            target_cover=0,
+        )
+        return {
+            ADMIT_READY: _StoreAdmission.READY,
+            ADMIT_NULL: _StoreAdmission.NULL_BLOCK,
+            ADMIT_NOT_HASHED: _StoreAdmission.NOT_HASHED,
+            ADMIT_IN_FLIGHT: _StoreAdmission.IN_FLIGHT,
+            ADMIT_ALREADY: _StoreAdmission.ALREADY_CACHED,
+        }[why[0]]
+
+    def _alloc_cpu_pairs(self, gpu_gids: list[int]) -> list[int]:
+        """Host destinations for GPU blocks, each from its own backing's host
+        pool; index-parallel with ``gpu_gids``."""
+        if not gpu_gids:
+            return []
+        assert self.gpu_pools is not None
+        backings = [self.gpu_pools.backing_of(g) for g in gpu_gids]
+        fresh = {
+            b: iter(self.cpu_pools.new_blocks(b, backings.count(b)))
+            for b in dict.fromkeys(backings)
+        }
+        return [next(fresh[b]) for b in backings]
 
     def get_boundary_store_stats(self) -> BoundaryStoreStats:
         return replace(self.boundary_store_stats)
@@ -1027,15 +1353,10 @@ class SimpleCPUOffloadScheduler:
             MetricName.USED_BLOCKS,
             self.num_cpu_blocks - self.cpu_block_pool.get_num_free_blocks(),
         )
-        pending = sum(
-            len(t.cpu_block_ids)
-            for t in (
-                *self._store_event_to_blocks.values(),
-                *self._pending_finished_stores.values(),
-                *self._abandoned_store_event_to_blocks.values(),
-            )
+        # Store bookkeeping lives in the transfer table (C++ core, S5c).
+        stats.set_gauge(
+            MetricName.PENDING_STORE_BLOCKS, self._t.pending_store_blocks()
         )
-        stats.set_gauge(MetricName.PENDING_STORE_BLOCKS, pending)
         stats.set_gauge(MetricName.INFO, 1, self._info_labelvalues)
         return stats
 
@@ -1044,95 +1365,95 @@ class SimpleCPUOffloadScheduler:
 
         Load completions arrive via finished_recving (real req_ids).
         Store completions arrive via kv_connector_worker_meta as
-        per-event worker counts. We accumulate across steps and process
-        a store event only when all workers have reported completion.
+        per-event worker counts; the table sums them across steps and hands
+        back an event once all workers have reported it.
         """
+        t = self._t
         # --- Load completions ---
         for req_id in list(connector_output.finished_recving or []):
-            completed_blocks = self._cleanup_load_request(req_id)
+            completed_blocks = t.load_done(req_id)
             if completed_blocks:
                 self._interval_load_blocks_completed += completed_blocks
 
         # --- Store completions ---
         meta = connector_output.kv_connector_worker_meta
-        if not isinstance(meta, SimpleCPUOffloadWorkerMetadata):
-            return
-        for event_idx, count in meta.completed_store_events.items():
-            total = self._store_event_pending_counts.get(event_idx, 0) + count
-            if total >= self._expected_worker_count:
-                self._store_event_pending_counts.pop(event_idx, None)
-                self._process_store_event(event_idx)
-            else:
-                self._store_event_pending_counts[event_idx] = total
+        if isinstance(meta, SimpleCPUOffloadWorkerMetadata):
+            for event_idx in t.report_stores(list(meta.completed_store_events.items())):
+                gpu_ids, cpu_ids = t.store_pairs(event_idx)
+                self._register_stored_copies(
+                    gpu_ids,
+                    cpu_ids,
+                    self._store_meta.pop(event_idx, None),
+                    keys=self._snapshot_keys.pop(event_idx, None),
+                )
+                t.release_store(event_idx)
+                if self._preempt_pins:
+                    self._preempt_pins.difference_update(gpu_ids)
+                logger.debug(
+                    "Store event %d completed: cached %d blocks to CPU",
+                    event_idx,
+                    len(cpu_ids),
+                )
 
-    def _process_store_event(self, event_idx: int) -> None:
-        """Process a fully-completed store event."""
-        transfer = self._store_event_to_blocks.pop(event_idx, None)
-        if transfer is None:
-            transfer = self._abandoned_store_event_to_blocks.pop(event_idx, None)
-            if transfer is None:
-                return  # guard stale events from before a reset() call
-            self._release_transfer_refs(transfer)
-            return
+        # Store refs are released above, so the scheduler's free of these
+        # requests is the last one and decides their LRU order (T15).
+        if ready := t.take_ready():
+            if connector_output.finished_sending is None:
+                connector_output.finished_sending = set()
+            connector_output.finished_sending |= set(ready)
 
-        if not self._lazy_mode:
-            self._in_flight_store_gpu_blocks.difference_update(transfer.gpu_block_ids)
-
-        self._process_store_completion(
-            transfer.gpu_block_ids,
-            transfer.cpu_block_ids,
-            transfer.block_meta,
-        )
-        logger.debug(
-            "Store event %d completed: cached %d blocks to CPU",
-            event_idx,
-            len(transfer.cpu_block_ids),
-        )
-
-        # Eager only: update per-req state
-        if not self._lazy_mode:
-            for req_id in self._store_event_to_reqs.pop(event_idx, []):
-                state = self._reqs_to_store.get(req_id)
-                if state is None:
-                    continue
-                state.store_events.discard(event_idx)
-                if (
-                    state.finished
-                    and not state.store_events
-                    and req_id not in self._pending_finished_stores
-                ):
-                    self._requeue_cpu_prefix(state.request)
-                    self._cleanup_store_request(req_id)
-
-    def _process_store_completion(
+    def _register_stored_copies(
         self,
         gpu_block_ids: list[int],
         cpu_block_ids: list[int],
         block_meta: list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None = None,
+        keys: list[_BlockKeys] | None = None,
     ) -> None:
-        """Register copied blocks in the CPU prefix cache and release refs."""
+        """Register copied blocks in the CPU prefix cache (and emit their KV
+        events). The transfer table releases the pins afterwards. ``keys``:
+        the GPU blocks' keys captured when the copy was staged (a sync
+        preemption snapshot's GPU block may have been re-keyed since)."""
         assert len(cpu_block_ids) == len(gpu_block_ids)
         assert block_meta is None or len(block_meta) == len(gpu_block_ids)
 
-        cpu_blocks = [self.cpu_block_pool.blocks[bid] for bid in cpu_block_ids]
-
-        assert self._gpu_block_pool is not None
-        for i, (gpu_block_id, cpu_block) in enumerate(zip(gpu_block_ids, cpu_blocks)):
-            gpu_block = self._gpu_block_pool.blocks[gpu_block_id]
-            primary_hash = gpu_block.block_hash
+        gpu_pools = self.gpu_pools
+        assert gpu_pools is not None
+        for i, (gpu_block_id, cpu_block_id) in enumerate(
+            zip(gpu_block_ids, cpu_block_ids)
+        ):
+            gpu_backing, gpu_local = gpu_pools.locate(gpu_block_id)
+            gpu_pool = gpu_pools.pools[gpu_backing]
+            gpu_block = gpu_pool.blocks[gpu_local]
+            cpu_backing, cpu_local = self.cpu_pools.locate(cpu_block_id)
+            assert cpu_backing == gpu_backing, "transfer pair crosses backings"
+            cpu_pool = self.cpu_pools.pools[cpu_backing]
+            cpu_block = cpu_pool.blocks[cpu_local]
+            if keys is None:
+                primary_hash = gpu_block.block_hash
+                primary_tokens = gpu_block.block_hash_num_tokens
+                secondary_hashes = gpu_pool.cached_block_hashes_by_block.get(
+                    gpu_local, ()
+                )
+            else:
+                primary_hash, primary_tokens, secondary_hashes = keys[i]
             assert primary_hash is not None
-            self.cpu_block_pool._insert_block_hash(
+            if _S5D_DEBUG and keys is not None:
+                logger.warning(
+                    "TETNIC_S5D_REGISTER gpu=%d cpu=%d backing=%d group=%d "
+                    "tokens=%s secondary=%d hash=%s gpu_now=%s",
+                    gpu_block_id, cpu_block_id, cpu_backing,
+                    get_group_id(primary_hash), primary_tokens,
+                    len(secondary_hashes), get_block_hash(primary_hash).hex()[:16],
+                    None if gpu_block.block_hash is None
+                    else get_block_hash(gpu_block.block_hash).hex()[:16],
+                )
+            cpu_pool._insert_block_hash(
                 primary_hash,
                 cpu_block,
-                num_tokens=gpu_block.block_hash_num_tokens,
-            )
-            secondary_hashes = self._gpu_block_pool.cached_block_hashes_by_block.get(
-                gpu_block_id, ()
+                num_tokens=primary_tokens,
             )
             for block_hash in secondary_hashes:
-                self.cpu_block_pool._insert_block_hash(
-                    block_hash, cpu_block, num_tokens=None
-                )
+                cpu_pool._insert_block_hash(block_hash, cpu_block, num_tokens=None)
             if self.enable_kv_cache_events:
                 meta_by_hash = block_meta[i] if block_meta is not None else {}
                 primary_group_idx = get_group_id(primary_hash)
@@ -1174,7 +1495,7 @@ class SimpleCPUOffloadScheduler:
                         token_ids = meta.token_ids if meta else []
                         parent_block_hash = meta.parent_block_hash if meta else None
                         extra_keys = meta.extra_keys if meta else None
-                    self.cpu_block_pool.kv_event_queue.append(
+                    cpu_pool.kv_event_queue.append(
                         BlockStored(
                             block_hashes=[
                                 maybe_convert_block_hash(get_block_hash(block_hash))
@@ -1204,32 +1525,11 @@ class SimpleCPUOffloadScheduler:
                         )
                     )
 
-        # Free CPU and GPU blocks' ref counts to turn them into prefix cache.
-        # Lazy stores come from the GPU eviction end; return them there.
-        self.cpu_block_pool.free_blocks(cpu_blocks)
-        gpu_blocks = [self._gpu_block_pool.blocks[bid] for bid in gpu_block_ids]
-        self._gpu_block_pool.free_blocks(gpu_blocks)
-        if self._lazy_mode:
-            self._gpu_block_pool.deprioritize_blocks(
-                b for b in gpu_blocks if b.block_hash is not None
-            )
-
-    def _release_transfer_refs(self, transfer: TransferMeta) -> None:
-        """Release transfer refs without making copied data cacheable."""
-        cpu_blocks = [self.cpu_block_pool.blocks[bid] for bid in transfer.cpu_block_ids]
-        self.cpu_block_pool.free_blocks(cpu_blocks)
-        assert self._gpu_block_pool is not None
-        self._gpu_block_pool.free_blocks(
-            self._gpu_block_pool.blocks[bid] for bid in transfer.gpu_block_ids
-        )
 
     def has_pending_stores(self) -> bool:
-        """Return True if a store transfer is queued or in flight."""
-        return bool(
-            self._pending_finished_stores
-            or self._store_event_to_blocks
-            or self._abandoned_store_event_to_blocks
-        )
+        """Return True if a store transfer is queued or in flight, or a held
+        request still has to be handed back to the scheduler."""
+        return self._t.has_pending_stores()
 
     def request_finished(
         self,
@@ -1238,33 +1538,8 @@ class SimpleCPUOffloadScheduler:
     ) -> tuple[bool, dict[str, Any] | None]:
         """Always returns (False, None). GPU blocks are protected by ref_cnt,
         so the scheduler can free blocks immediately."""
-        req_id = request.request_id
-
-        # Release any temp CPU hit pin from get_num_new_matched_tokens()
-        # if request is canceled or preempted before update_state_after_alloc()
-        pending = self._pending_cpu_hits.pop(req_id, None)
-        if pending is not None:
-            self._free_pending_cpu_hit(pending)
-        self._pending_local_hits.pop(req_id, None)
-
-        # Handle load: defer cleanup if load is in-flight
-        load_state = self._reqs_to_load.get(req_id)
-        if load_state is not None:
-            if load_state.load_event is not None:
-                load_state.finished = True  # Defer: load in-flight
-            else:
-                self._cleanup_load_request(req_id)
-
-        # Handle store (eager mode only): defer cleanup if stores in-flight
-        if not self._lazy_mode:
-            store_state = self._reqs_to_store.get(req_id)
-            if store_state is not None:
-                if store_state.store_events or req_id in self._pending_finished_stores:
-                    store_state.finished = True  # Defer: stores in-flight
-                else:
-                    self._requeue_cpu_prefix(request)
-                    self._cleanup_store_request(req_id)
-
+        self._pending_local_hits.pop(request.request_id, None)
+        self._finish(request.request_id, [])
         return False, None
 
     def request_finished_all_groups(
@@ -1272,24 +1547,57 @@ class SimpleCPUOffloadScheduler:
         request: "Request",
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
+        """Hold the scheduler's free while any of the request's stored-group
+        blocks is still being copied to host. Releasing a store pin re-queues
+        a block at the MRU end, so freeing around the pins would put the
+        prompt head (stored early) ahead of its tail in the LRU queue and
+        evict it first; holding and freeing once, via the coordinator's
+        tail-first chain, keeps the head last (T15)."""
         self._queue_finished_eager_store(request, block_ids)
-        return self.request_finished(request, block_ids=[])
+        assert self.gpu_pools is not None
+        # Scheduler block ids are pool ids; the table's are global ids.
+        gids = [
+            self.gpu_pools.gid_of_group(g, bid)
+            for g in self.prefix_cacheable_group_ids
+            if g < len(block_ids)
+            for bid in block_ids[g]
+            if bid is not None and bid >= 0
+        ]
+        return self._finish(request.request_id, gids), None
+
+    def _finish(self, req_id: str, held_candidates: list[int]) -> bool:
+        """Drop the request's hit pin and its undispatched load (a dispatched
+        load is released on completion), forget its store cursors, and hold
+        it if a candidate block is in flight."""
+        self._pending_cpu_hits.pop(req_id, None)
+        self._reqs_to_store.pop(req_id, None)
+        return self._t.finish(req_id, held_candidates)
 
     def _queue_finished_eager_store(
         self, request: "Request", block_ids: tuple[list[int], ...]
     ) -> None:
         """Queue confirmed eager blocks omitted after a request enters decode."""
         state = self._reqs_to_store.get(request.request_id)
-        gpu_pool = self._gpu_block_pool
-        if state is None or gpu_pool is None:
+        gpu_pools = self.gpu_pools
+        if state is None or gpu_pools is None:
             return
-        num_free = self.cpu_block_pool.get_num_free_blocks()
         gpu_ids, _, block_meta = self._select_eager_blocks_to_store(state, block_ids)
+        # Host capacity is per backing: _alloc_cpu_pairs takes each block from
+        # the host pool of its own backing, so one pool free count is neither
+        # the limit nor the budget (two backings, e.g. INT8 KV with sliding
+        # window layers skipped on host).
+        budget = {b: self.cpu_pools.num_free(b) for b in self._transfer_backings}
+        for gid in set(gpu_ids):
+            budget[gpu_pools.backing_of(gid)] -= 1
         # Decode tokens can fill a boundary block already selected by the
         # positional scan above; pass `set(gpu_ids)` so we never allocate two
         # CPU blocks for one GPU block.
         sources = self._find_finish_store_sources(state, block_ids, set(gpu_ids))
-        for gpu_block_id in islice(sources, num_free - len(gpu_ids)):
+        for gpu_block_id in sources:
+            backing = gpu_pools.backing_of(gpu_block_id)
+            if budget.get(backing, 0) <= 0:
+                continue
+            budget[backing] -= 1
             gpu_ids.append(gpu_block_id)
             if block_meta is not None:
                 # The block's own hashes are registered at completion, so no
@@ -1298,12 +1606,131 @@ class SimpleCPUOffloadScheduler:
                 block_meta.append({})
         if not gpu_ids:
             return
-        cpu_blocks = self.cpu_block_pool.get_new_blocks(len(gpu_ids))
-        self._pending_finished_stores[request.request_id] = TransferMeta(
-            gpu_ids, [b.block_id for b in cpu_blocks], block_meta
-        )
-        self._in_flight_store_gpu_blocks.update(gpu_ids)
-        gpu_pool.touch([gpu_pool.blocks[bid] for bid in gpu_ids])
+        cpu_ids = self._alloc_cpu_pairs(gpu_ids)
+        self._t.stage_store(gpu_ids, cpu_ids, True)
+        if block_meta is not None:
+            self._finished_store_meta.extend(block_meta)
+
+    def request_preempted(
+        self,
+        request: "Request",
+        block_ids: tuple[list[int], ...],
+        state_offloads: list[tuple[int, int, int]],
+    ) -> None:
+        """Copy what a preempted request needs to resume where it stopped
+        (design S5d): its confirmed pages not yet on host (eager stores lag a
+        step, and the preemption resets the request's store cursor) and the
+        Mamba states it resumes from. Called before the scheduler frees the
+        blocks. ``async`` pins the GPU blocks until the store completes;
+        ``has_preempt_snapshot_pins`` then tells the scheduler to wait for
+        them rather than preempt another request."""
+        state = self._reqs_to_store.get(request.request_id)
+        if state is None:
+            return
+        if self._preempt_snapshot != "off" and self.gpu_pools is not None:
+            self._stage_preempt_snapshot(state, block_ids, state_offloads)
+        # The resume sends the whole block table again, and under the V2 model
+        # runner as a new request (no resumed flag for the reset below in
+        # _prepare_eager_store_specs): start this request's cursors over here.
+        num_groups = len(self.cpu_kv_cache_config.kv_cache_groups)
+        state.block_ids = tuple([] for _ in range(num_groups))
+        state.num_stored_blocks = [0] * num_groups
+
+    def _stage_preempt_snapshot(
+        self,
+        state: StoreRequestState,
+        block_ids: tuple[list[int], ...],
+        state_offloads: list[tuple[int, int, int]],
+    ) -> None:
+        gpu_pools = self.gpu_pools
+        assert gpu_pools is not None
+        if _S5D_DEBUG:
+            self._s5d_why = []
+        try:
+            gpu_ids, _, block_meta = self._select_eager_blocks_to_store(state, block_ids)
+        finally:
+            why, self._s5d_why = getattr(self, "_s5d_why", None), None
+        if why is not None:
+            logger.warning(
+                "TETNIC_S5D_SELECT %s computed=%d stored=%s nblocks=%s why=%s",
+                state.request.request_id, state.request.num_computed_tokens,
+                list(state.num_stored_blocks), [len(b) for b in block_ids], why,
+            )
+        num_free = {b: self.cpu_pools.num_free(b) for b in self._transfer_backings}
+        for gid in gpu_ids:
+            num_free[gpu_pools.backing_of(gid)] -= 1
+        for group_id, pool_block_id, _ in state_offloads:
+            if group_id not in self.prefix_cacheable_group_ids:
+                continue
+            backing = gpu_pools.backing_of_group(group_id)
+            if backing not in num_free or num_free[backing] <= 0:
+                continue
+            gid = gpu_pools.gid(backing, pool_block_id)
+            if gid in gpu_ids or (
+                self._classify_store_candidate(gpu_pools.block(gid), gid)
+                is not _StoreAdmission.READY
+            ):
+                continue
+            gpu_ids.append(gid)
+            num_free[backing] -= 1
+            if block_meta is not None:
+                # Registered from the block's own hashes at completion.
+                block_meta.append({})
+        if _S5D_DEBUG:
+            logger.warning(
+                "TETNIC_S5D_STAGE %s computed=%d gpu_ids=%s backings=%s "
+                "state_offloads=%s free=%s",
+                state.request.request_id, state.request.num_computed_tokens,
+                gpu_ids, [gpu_pools.backing_of(g) for g in gpu_ids],
+                state_offloads, num_free,
+            )
+            logger.warning(
+                "TETNIC_S5D_STAGE_KEYS %s req_hashes=%s gpu_hashes=%s",
+                state.request.request_id,
+                [bytes(h).hex()[:16] for h in state.request.block_hashes[:3]],
+                [
+                    (gpu_pools.block(g).block_hash is not None)
+                    and (get_group_id(gpu_pools.block(g).block_hash),
+                         get_block_hash(gpu_pools.block(g).block_hash).hex()[:16],
+                         gpu_pools.block(g).block_hash_num_tokens)
+                    for g in gpu_ids
+                ],
+            )
+        if not gpu_ids:
+            return
+        cpu_ids = self._alloc_cpu_pairs(gpu_ids)
+        self.preempt_snapshot_blocks += len(gpu_ids)
+        if self._preempt_snapshot == "sync":
+            # Copied before the step touches any block; the GPU blocks are
+            # free at once, so their keys are taken now.
+            for gid in gpu_ids:
+                backing, local = gpu_pools.locate(gid)
+                pool = gpu_pools.pools[backing]
+                block = pool.blocks[local]
+                self._snapshot_staged_keys.append(
+                    (
+                        block.block_hash,
+                        block.block_hash_num_tokens,
+                        tuple(pool.cached_block_hashes_by_block.get(local, ())),
+                    )
+                )
+            if block_meta is not None:
+                self._snapshot_staged_meta.extend(block_meta)
+            self._t.stage_snapshot(gpu_ids, cpu_ids)
+            return
+        self._t.stage_store(gpu_ids, cpu_ids, True)
+        if block_meta is not None:
+            self._finished_store_meta.extend(block_meta)
+        self._preempt_pins.update(gpu_ids)
+
+    @property
+    def preempt_snapshot_enabled(self) -> bool:
+        return self._preempt_snapshot != "off"
+
+    def has_preempt_snapshot_pins(self) -> bool:
+        """A preempted request's blocks are pinned for a snapshot store that
+        has not completed: they return to the pool when it does."""
+        return bool(self._preempt_pins)
 
     def _find_finish_store_sources(
         self,
@@ -1361,10 +1788,14 @@ class SimpleCPUOffloadScheduler:
                 indices = chain((tail_idx,), indices)
             for idx in indices:
                 gpu_block_id = group_ids[idx]
-                if (
-                    gpu_block_id in seen
-                    or gpu_block_id in self._in_flight_store_gpu_blocks
-                ):
+                # Scheduler block ids are pool-local; the table and `seen`
+                # carry global ids (identical for a single backing).
+                gid = (
+                    self.gpu_pools.gid_of_group(group_idx, gpu_block_id)
+                    if self.gpu_pools is not None
+                    else gpu_block_id
+                )
+                if gid in seen or self._t.in_flight(gid):
                     continue
                 gpu_block = gpu_pool.blocks[gpu_block_id]
                 primary = gpu_block.block_hash
@@ -1380,8 +1811,8 @@ class SimpleCPUOffloadScheduler:
                     )
                 )
                 if primary_missing or alias_missing:
-                    seen.add(gpu_block_id)
-                    yield gpu_block_id
+                    seen.add(gid)
+                    yield gid
 
     def _free_pending_cpu_hit(
         self, pending: tuple[tuple[list["KVCacheBlock"], ...], int, int]
@@ -1458,8 +1889,8 @@ class SimpleCPUOffloadScheduler:
     def _cleanup_store_request(self, req_id: str) -> None:
         """Release store metadata for a request.
 
-        Metadata-only cleanup but no block freeing. Job completion handles
-        block caching and GPU ref freeing via _process_store_completion().
+        Metadata-only cleanup but no block freeing; block caching and GPU ref
+        releasing happen in update_connector_output().
         """
         state = self._reqs_to_store.pop(req_id, None)
         if state is None:
@@ -1473,7 +1904,9 @@ class SimpleCPUOffloadScheduler:
         state.store_events.clear()
 
     def take_events(self) -> Iterable[KVCacheEvent]:
-        events = self.cpu_block_pool.take_events()
+        events = [
+            e for b in self.cpu_pools.backings for e in self.cpu_pools.pools[b].take_events()
+        ]
         for event in events:
             if isinstance(event, BlockRemoved):
                 event.medium = self.kv_event_medium
@@ -1484,40 +1917,23 @@ class SimpleCPUOffloadScheduler:
         """Abandon pending transfers and reset the CPU cache when safe.
 
         Worker-side DMA may still be using blocks after reset is requested.
-        Keep those block refs pinned until the existing completion path reports
-        the transfer finished, then release refs without caching abandoned
+        The table keeps those pins until the existing completion path reports
+        the transfer finished, then releases them without caching abandoned
         store results.
         """
-        for pending in self._pending_cpu_hits.values():
-            self._free_pending_cpu_hit(pending)
+        # Pending-hit pins are table-held; drop them (and the metadata) so a
+        # reset cannot leave a stale pending hit behind.
+        for pending_req_id in list(self._pending_cpu_hits):
+            self._t.release_hit(pending_req_id)
         self._pending_cpu_hits.clear()
+        idle = self._t.reset()
         self._pending_local_hits.clear()
-
-        self._abandoned_store_event_to_blocks.update(self._store_event_to_blocks)
-        for transfer in self._pending_finished_stores.values():
-            self._release_transfer_refs(transfer)
-        self._pending_finished_stores.clear()
-
-        self._store_event_to_blocks.clear()
-        self._in_flight_store_gpu_blocks.clear()
-
-        # Loads that have not been sent to the worker cannot have running DMA.
-        # In-flight loads stay pinned and are cleaned up on completion.
-        for req_id in list(self._reqs_to_load):
-            state = self._reqs_to_load.pop(req_id)
-            if state.load_event is None:
-                self._reqs_to_load[req_id] = state
-                self._cleanup_load_request(req_id)
-            else:
-                self._abandoned_reqs_to_load[req_id] = state
-
+        self._preempt_pins.clear()
+        self._snapshot_staged_keys, self._snapshot_staged_meta = [], []
+        self._snapshot_keys.clear()
+        self._store_meta.clear()
+        self._finished_store_meta = []
         self._reqs_to_store.clear()
-        self._store_event_to_reqs.clear()
-        self._store_event_pending_counts = {
-            event_idx: count
-            for event_idx, count in self._store_event_pending_counts.items()
-            if event_idx in self._abandoned_store_event_to_blocks
-        }
         # Seed the fresh counters with outcomes since the last drain so a
         # mid-interval reset() does not drop them from the next report.
         undrained = BoundaryStoreStats(
@@ -1532,11 +1948,10 @@ class SimpleCPUOffloadScheduler:
         )
         self.boundary_store_stats = undrained
         self._boundary_stats_snapshot = BoundaryStoreStats()
-        # NOTE: _load_event_counter / _store_event_counter are not
-        # reset as they are monotonic and must stay ahead of the workers
-        # high-water marks to avoid event index collisions
-
-        if self._abandoned_store_event_to_blocks or self._abandoned_reqs_to_load:
+        # Event indexes stay monotonic in the table, ahead of the workers'
+        # high-water marks, so they never collide.
+        if not idle:
             return False
 
-        return self.cpu_block_pool.reset_prefix_cache()
+        # Every host pool, even when one refuses (it logs why).
+        return all([p.reset_prefix_cache() for p in self.cpu_pools.pools.values()])

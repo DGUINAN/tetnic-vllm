@@ -232,6 +232,10 @@ class SchedulerStats:
     num_waiting_reqs: int = 0  # waiting requests not deferred
     # waiting requests deferred by transient constraints or a blocked status
     num_skipped_waiting_reqs: int = 0
+    # KV admission refusals since the last stats (backfill admission).
+    num_admission_skips: int = 0
+    # Seconds the admission head has waited; 0 when there is none.
+    admission_head_age_s: float = 0.0
     # requests preempted since the previous stats, counted at preemption time
     num_preempted_reqs: int = 0
 

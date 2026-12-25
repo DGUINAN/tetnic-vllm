@@ -14,6 +14,8 @@ import subprocess
 from collections.abc import Callable
 from enum import Enum
 from typing import TYPE_CHECKING, Any, NoReturn
+if TYPE_CHECKING:
+    from vllm.config import KernelConfig
 
 import regex as re
 import torch
@@ -26,9 +28,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_deep_gemm
 from vllm.utils.math_utils import cdiv
-
-if TYPE_CHECKING:
-    from vllm.config import KernelConfig
 
 # Model type -> Blackwell device capability families to auto-disable DeepGemm on.
 _DEEPGEMM_BLACKWELL_EXCLUDED_MODEL_TYPES: dict[str, tuple[int, ...]] = {

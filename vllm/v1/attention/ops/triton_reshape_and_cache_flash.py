@@ -301,8 +301,11 @@ def triton_reshape_and_cache_flash_per_token_head_quant(
     v_scale_cache: torch.Tensor,  # [num_blocks, block_size, num_kv_heads] float32
     slot_mapping: torch.Tensor,  # [num_tokens]
     kv_quant_mode: KVQuantMode,
+    zones=None,
 ):
     """Quantize key/value per (token, head) and write to paged cache.
+
+    ``zones`` (INT4 only, tetnic KV zones): also write shadowed pages' INT8 copy.
 
     Computes one scale = absmax / QUANT_MAX per (token, head), stores
     quantized data in key_cache/value_cache, and stores the float32
@@ -325,6 +328,7 @@ def triton_reshape_and_cache_flash_per_token_head_quant(
             slot_mapping,
             k_scale_cache=k_scale_cache,
             v_scale_cache=v_scale_cache,
+            zones=zones,
         )
         return
 

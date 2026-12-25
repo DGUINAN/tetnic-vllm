@@ -89,6 +89,25 @@ from .utils import mamba_layer, new_kv_cache_group, sliding_window_layer
 pytestmark = pytest.mark.cpu_test
 
 
+from vllm.v1.core.block_pool import _kv_core_c_present  # noqa: E402
+
+# The skip must use the ENGINE's own gate (core IN USE = importable AND
+# VLLM_KV_CORE=1), not a bare importability probe: with the .so installed
+# and the knob off, python is the authority and these tests apply.
+skip_with_kv_core_c = pytest.mark.skipif(
+    _kv_core_c_present(),
+    reason=(
+        "asserts the python-standalone oracle; with the C++ kv core in "
+        "use the core owns the pool's ordering (unsorted drain handouts) "
+        "and the python path is not standalone "
+        "(block_pool._kv_core_c_present). Decode-resume retention is not "
+        "one of the skipped behaviors: the core's request free carries "
+        "the clause (csrc/kv_core RequestTables::pop) and python and "
+        "core do the same in both knob states."
+    ),
+)
+
+
 def _swa_layer(sliding_window: int, **spec_kwargs) -> KVCacheLayerConfig:
     return sliding_window_layer(AttentionSpec(**spec_kwargs), sliding_window)
 
@@ -2552,6 +2571,7 @@ def test_block_ids_for_computed_tokens_use_dcp_block_size(dcp):
     )
 
 
+@skip_with_kv_core_c
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
 def test_prefill(hash_fn):
     block_size = 16
@@ -3377,9 +3397,11 @@ def test_hybrid_cache_mamba_align_shared_prefix_detection():
         cache_config=SimpleNamespace(block_size=block_size),
         max_num_scheduled_tokens=3 * block_size,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
+        _step_prefill_cap=0,
         num_hash_lookahead_tokens=0,
         hash_block_size=block_size,
         mamba_partial_cache_hit=False,
+        external_hit_reprefill_tokens=0,
         mamba_shared_prefix_checkpoint=False,
         mamba_has_prefill_checkpoint_blocks=False,
     )
@@ -3976,7 +3998,8 @@ def test_cache_blocks(hash_fn):
     req = make_request("0", list(range(14)), block_size, hash_fn)
 
     # Test that blocks are cached correctly for 2 full blocks from the start.
-    blocks = [KVCacheBlock(block_id=i) for i in range(2)]
+    # Id 0 is the sealed null block: never a prefix-cache entry.
+    blocks = [KVCacheBlock(block_id=i + 1) for i in range(2)]
 
     block_pool.cache_full_blocks(
         request=req,
@@ -3992,7 +4015,7 @@ def test_cache_blocks(hash_fn):
 
     # Test that blocks that don't start from the beginning are cached
     # correctly.
-    blocks += [KVCacheBlock(block_id=2)]
+    blocks += [KVCacheBlock(block_id=3)]
     block_pool.cache_full_blocks(
         request=req,
         blocks=blocks,
@@ -4020,7 +4043,8 @@ def test_cache_blocks_multi_group():
     req = make_request("0", list(range(14)), block_size, sha256)
 
     # Cache the blocks for group 0.
-    blocks = [KVCacheBlock(block_id=i) for i in range(2)]
+    # Id 0 is the sealed null block: never a prefix-cache entry.
+    blocks = [KVCacheBlock(block_id=i + 1) for i in range(2)]
     block_pool.cache_full_blocks(
         request=req,
         blocks=blocks,
@@ -4034,7 +4058,7 @@ def test_cache_blocks_multi_group():
     assert all([block.block_hash is not None for block in blocks])
 
     # Cache the blocks for group 1.
-    blocks = [KVCacheBlock(block_id=i) for i in range(3)]
+    blocks = [KVCacheBlock(block_id=i + 1) for i in range(3)]
     block_pool.cache_full_blocks(
         request=req,
         blocks=blocks,
@@ -4428,7 +4452,8 @@ def test_prefix_cache_stats_disabled():
 
 
 def test_maybe_evict_cached_block():
-    pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
+    # Id 0 is the sealed null block: cache the four real blocks after it.
+    pool = BlockPool(num_gpu_blocks=5, enable_caching=True, hash_block_size=16)
     block_hash0 = make_block_hash_with_group_id(BlockHash(b"10"), 1000)
     block_hash1 = make_block_hash_with_group_id(BlockHash(b"20"), 2000)
     block_hash2 = make_block_hash_with_group_id(BlockHash(b"30"), 3000)
@@ -4439,31 +4464,45 @@ def test_maybe_evict_cached_block():
         # block3 had the exact same block_hash as the first block
         block_hash0,
     ]
-    assert len(pool.blocks) == len(block_hashes)
+    assert len(pool.blocks) - 1 == len(block_hashes)
     # Manually add all blocks to cached_blocks
-    for block, block_hash in zip(pool.blocks, block_hashes):
+    for block, block_hash in zip(pool.blocks[1:], block_hashes):
         block.set_block_hash(block_hash)
         pool.cached_block_hash_to_block.insert(block_hash, block)
 
-    block0, block1, block2, block3 = pool.blocks
+    block0, block1, block2, block3 = pool.blocks[1:]
     cache = pool.cached_block_hash_to_block
     # Only bytes and block ids, and explicitly untracked: never traversed by GC.
     assert not gc.is_tracked(cache._cache)
-    assert cache._cache == {block_hash0: 0, block_hash1: 1, block_hash2: 2}
-    assert cache._dup_ids == {block_hash0: {0: None, 3: None}}
+    assert cache._cache == {
+        block_hash0: block0.block_id,
+        block_hash1: block1.block_id,
+        block_hash2: block2.block_id,
+    }
+    assert cache._dup_ids == {
+        block_hash0: {block0.block_id: None, block3.block_id: None}
+    }
     # Evict block1
     pool._maybe_evict_cached_block(block1)
-    assert cache._cache == {block_hash0: 0, block_hash2: 2}
-    assert cache._dup_ids == {block_hash0: {0: None, 3: None}}
+    assert cache._cache == {
+        block_hash0: block0.block_id,
+        block_hash2: block2.block_id,
+    }
+    assert cache._dup_ids == {
+        block_hash0: {block0.block_id: None, block3.block_id: None}
+    }
     # Evict block0: block_hash0 entry should NOT be removed, as block3
     # also use the same hash
     pool._maybe_evict_cached_block(block0)
-    assert cache._cache == {block_hash0: 3, block_hash2: 2}
+    assert cache._cache == {
+        block_hash0: block3.block_id,
+        block_hash2: block2.block_id,
+    }
     assert cache.get_one_block(block_hash0) is block3
     assert cache._dup_ids == {}
     # Evict block2
     pool._maybe_evict_cached_block(block2)
-    assert cache._cache == {block_hash0: 3}
+    assert cache._cache == {block_hash0: block3.block_id}
     # Evict block3
     pool._maybe_evict_cached_block(block3)
     assert cache._cache == {}
@@ -5822,6 +5861,40 @@ def test_zero_retention_is_ignored_for_full_attention():
     assert manager.coordinator.retention_interval == 0
 
 
+def test_mamba_layout_accepts_positive_retention_interval_1648():
+    """The production Mamba hybrid layout starts with interval 1648.
+
+    The live V100 engine runs --prefix-cache-retention-interval 1648 with
+    Mamba groups (align mode): one state per 1648-token segment, the
+    segment-aligned candidate of MambaManager.reachable_block_mask. The
+    1219 merge's upstream validator rejected every positive interval on a
+    Mamba layout and contradicted the mask; the check accepts positive
+    multiples of scheduler_block_size for Mamba again."""
+    block_size = 16
+    kv_cache_config = _make_hybrid_kv_cache_config(
+        block_size, 200, ["full", "mamba"]
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        scheduler_block_size=block_size,
+        retention_interval=1648,
+    )
+    assert manager.coordinator.retention_interval == 1648
+    # 1650 is not a multiple of the scheduler block size: still rejected.
+    with pytest.raises(ValueError, match="multiple of scheduler_block_size"):
+        make_kv_cache_manager(
+            kv_cache_config,
+            max_model_len=8192,
+            enable_caching=True,
+            hash_block_size=block_size,
+            scheduler_block_size=block_size,
+            retention_interval=1650,
+        )
+
+
 def test_positive_retention_rejects_full_attention():
     kv_cache_config = make_kv_cache_config(block_size=16, num_blocks=10)
     with pytest.raises(ValueError, match="no sliding-window"):
@@ -5844,12 +5917,18 @@ def test_positive_retention_rejects_full_attention():
     ids=["pure-mamba", "full-mamba", "full-swa-mamba"],
 )
 @pytest.mark.parametrize("retention_interval", [None, 0, 16, 64, -16])
-def test_mamba_retention_interval_only_allows_zero_or_none(
+def test_mamba_retention_interval_accepts_positive_segments(
     group_types, retention_interval
 ):
-    """Mamba and hybrid Mamba models only allow 0 or None retention_interval."""
+    """Tetnic live semantics: Mamba layouts accept positive retention
+    intervals (one state per interval-sized segment; production runs
+    1648) in addition to 0/None. The 1219 merge's upstream 0/None-only
+    rule contradicted MambaManager.reachable_block_mask and the live
+    engine; the check was restored to the live form, so this test (the
+    merge's pin of the 0/None-only rule) now pins the live rule: positive
+    multiples of scheduler_block_size pass, negatives are rejected."""
     kv_cache_config = _make_hybrid_kv_cache_config(16, 100, group_types)
-    if retention_interval in (0, None):
+    if retention_interval is None or retention_interval >= 0:
         manager = make_kv_cache_manager(
             kv_cache_config,
             max_model_len=8192,
@@ -5859,7 +5938,7 @@ def test_mamba_retention_interval_only_allows_zero_or_none(
         )
         assert manager.coordinator.retention_interval == retention_interval
     else:
-        with pytest.raises(ValueError, match="must be 0 or None"):
+        with pytest.raises(ValueError, match="non-negative"):
             make_kv_cache_manager(
                 kv_cache_config,
                 max_model_len=8192,
@@ -6884,10 +6963,19 @@ def test_mamba_reachable_block_mask_sparsifies_retention():
     assert retained(None) is None
     # interval 0 -> only the latest replay boundary (block 14).
     assert retained(0) == {14}
-    # Any non-zero interval is rejected for Mamba.
-    for invalid in (block_size, 64, -block_size):
-        with pytest.raises(ValueError, match="must be 0 or None"):
-            retained(invalid)
+    # POLICY (tetnic, Claude 2026-12-14 — names the conflict): upstream here
+    # rejected every non-zero interval for Mamba; tetnic runs a positive
+    # segment interval in production (Marvin's live V100 engine:
+    # --prefix-cache-retention-interval 1648 --mamba-cache-mode align), so
+    # positive intervals are now ACCEPTED and must produce one cached state
+    # per interval-sized segment. Negative intervals remain rejected.
+    # interval == block_size: per_segment <= 1 -> dense (None, every block)
+    assert retained(block_size) is None
+    # interval 64: one state per 4-block segment + the replay boundary
+    assert retained(64) == {3, 7, 11, 14, 15}
+    # negative remains rejected (tetnic keeps the negative guard)
+    with pytest.raises(ValueError, match="must be >= 0"):
+        retained(-block_size)
 
 
 def test_mamba_reachable_block_mask_pins_shared_prefix():
@@ -7022,6 +7110,7 @@ def test_mamba_shared_prefix_reuse_under_zero_retention():
     assert last_req_hit(retention=0, pin=True) == 2 * block_size
 
 
+@skip_with_kv_core_c
 @pytest.mark.parametrize("lookahead", [0, 1])
 def test_mamba_sparse_retention_caches_decode_resume_state_on_free(lookahead):
     """Sparse retention caches only the latest decode-crossed Mamba state, once
@@ -7084,6 +7173,7 @@ def test_mamba_sparse_retention_caches_decode_resume_state_on_free(lookahead):
     assert [len(blocks) for blocks in computed_blocks.blocks] == [6, 6]
 
 
+@skip_with_kv_core_c
 @pytest.mark.parametrize("lookahead", [0, 1])
 @pytest.mark.parametrize("fa_block_size,dcp", [(16, 1), (16, 8), (128, 1)])
 def test_mamba_decode_retains_only_latest_common_boundary(
@@ -7157,6 +7247,51 @@ def test_mamba_decode_retains_only_latest_common_boundary(
         num_hash_lookahead_tokens=lookahead,
     )
     assert manager.get_computed_blocks(divergent)[1] == 48
+
+
+@pytest.mark.parametrize("core_on", [False, True], ids=["core-off", "core-on"])
+def test_decode_resume_hit_survives_finish_core_on_off(core_on, monkeypatch):
+    """A second turn on a Mamba hybrid resumes from the latest decode
+    boundary, with the C++ KV core both off and on. This was a measured
+    merge regression (core on: hit 48 vs 528 off; the merge's parity gate
+    dropped python's retention while the core was present, and the core's
+    free path had no resume clause); fixed by the csrc/kv_core clause
+    (RequestTables::pop) + gate removal (2026-12-20). origin/tetnic with
+    the core on holds the 528-token hit."""
+    if core_on:
+        monkeypatch.setenv("VLLM_KV_CORE", "1")
+    else:
+        monkeypatch.delenv("VLLM_KV_CORE", raising=False)
+
+    mamba_block_size, hash_block_size = 16, 4
+    config = _make_hybrid_kv_cache_config(16, 200, ["full", "mamba"])
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=hash_block_size,
+        scheduler_block_size=mamba_block_size,
+        retention_interval=0,
+    )
+    req0 = make_request("0", list(range(52)), hash_block_size, sha256)
+    for chunk_end in (16, 32, 48, 52):
+        assert (
+            manager.allocate_slots(req0, chunk_end - req0.num_computed_tokens)
+            is not None
+        )
+        req0.num_computed_tokens = chunk_end
+    for token in range(1000, 1477):
+        req0.append_output_token_ids(token)
+        assert manager.allocate_slots(req0, 1)
+        req0.num_computed_tokens += 1
+    resume = req0.num_computed_tokens // mamba_block_size * mamba_block_size
+    assert resume == 528
+    manager.free(req0)
+
+    req1 = make_request(
+        "1", list(req0.all_token_ids) + [7] * 20, hash_block_size, sha256
+    )
+    assert manager.get_computed_blocks(req1)[1] == 528
 
 
 @pytest.mark.parametrize(

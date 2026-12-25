@@ -26,9 +26,14 @@ DEVINL uint2 f32_to_bf16x4(float4 f) {
 }
 
 DEVINL float tanh_approx(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+  // tanh.approx.f32 needs sm_75+; Volta (sm_70, V100) uses the precise tanhf.
+  return tanhf(x);
+#else
   float y;
   asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
   return y;
+#endif
 }
 
 // bf16x2 pair -> fp32 pair without CVT: low element shifts up, high is masked.

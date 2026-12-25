@@ -321,6 +321,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         return access
 
     @property
+    def external_hit_reprefill_tokens(self) -> int:
+        return max(
+            (c.external_hit_reprefill_tokens for c in self._connectors), default=0
+        )
+
+    @property
     def requires_kv_delivery(self) -> bool:
         return any(c.requires_kv_delivery for c in self._connectors)
 
@@ -1090,6 +1096,18 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             for c in self._connectors
         ]
         return any(accepted)
+
+    def wants_preempt_state(self) -> bool:
+        return any(c.wants_preempt_state() for c in self._connectors)
+
+    def request_preempted(
+        self,
+        request: "Request",
+        block_ids: tuple[list[int], ...],
+        state_offloads: list[tuple[int, int, int]],
+    ) -> None:
+        for c in self._connectors:
+            c.request_preempted(request, block_ids, state_offloads)
 
     def request_finished_all_groups(
         self,

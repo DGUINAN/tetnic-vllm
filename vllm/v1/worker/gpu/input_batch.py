@@ -9,7 +9,7 @@ import torch
 
 from vllm.triton_utils import tl, triton
 from vllm.utils import random_uuid
-from vllm.utils.math_utils import cdiv
+from vllm.v1.core.kv_cache_pages import need_pages
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.attn_utils import FastPrefillBatchMetadata
@@ -255,7 +255,7 @@ def set_dummy_context(
     input_batch: InputBatch,
     block_tables: "BlockTables",
     context_len: int,
-    num_kv_blocks_per_group: Sequence[int],
+    num_kv_blocks: int | Sequence[int],
     max_model_len: int,
     input_block_tables: Sequence[torch.Tensor] | None = None,
 ) -> None:
@@ -286,20 +286,26 @@ def set_dummy_context(
     )
 
     seq_len = context_len + query_len
-    for block_table, block_size, num_kv_blocks in zip(
-        input_block_tables, block_tables.block_sizes, num_kv_blocks_per_group
+    n_groups = len(input_block_tables)
+    if isinstance(num_kv_blocks, int):
+        pool_sizes = [num_kv_blocks] * n_groups
+    else:
+        pool_sizes = list(num_kv_blocks)
+        if len(pool_sizes) < n_groups:
+            pool_sizes.extend([pool_sizes[-1]] * (n_groups - len(pool_sizes)))
+    for block_table, block_size, n_kv in zip(
+        input_block_tables, block_tables.block_sizes, pool_sizes
     ):
-        num_blocks = min(cdiv(seq_len, block_size), block_table.shape[1])
+        # Cover of seq_len, capped by the table. Prefix would miss the
+        # partial last page and profile a short block_table slice.
+        num_blocks = min(need_pages(seq_len, block_size), block_table.shape[1])
         # Spans are disjoint until the pool runs out, then they wrap and share
         # blocks: profiling only needs the reads to be realistic, not distinct.
-        block_ids = (
-            torch.arange(
-                num_reqs * num_blocks,
-                dtype=block_table.dtype,
-                device=block_table.device,
-            )
-            % num_kv_blocks
-        )
+        # Independent slabs: wrap in that group's pool, not global max N
+        # (Cycle 66c: arange % 202 gathered into a 6-page GDN cache).
+        block_ids = torch.arange(
+            num_reqs * num_blocks, dtype=block_table.dtype, device=block_table.device
+        ) % max(int(n_kv), 1)
         block_table[:num_reqs, :num_blocks] = block_ids.view(num_reqs, num_blocks)
 
 

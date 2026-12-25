@@ -36,6 +36,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.weight_utils import check_quantized_weights_loaded
 from vllm.model_executor.model_loader.weight_utils import make_attention_sink
 from vllm.model_executor.utils import (
     copy_weight_,
@@ -398,6 +399,10 @@ class DFlashQwen3Attention(nn.Module):
             sinks=self.attention_sink_bias,
             query_pre_quantized=query_pre_quantized,
         )
+        # FA-V100 uses this to pick the DFlash non-causal paged-prefill
+        # fallback. get_kv_cache_spec also sets non_causal_multi_token_decode
+        # from it so hybrid grouping can tag the draft KV group.
+        self.attn.is_dflash_draft_attn = True
         self.causal = causal
         if current_platform.is_rocm():
             from vllm.platforms.rocm import on_gfx1x
@@ -483,6 +488,9 @@ class DFlashQwen3Attention(nn.Module):
         if self.v_scale is not None:
             v = v * self.v_scale
         attn_output = self.attn(q, k, v)
+        output_input_scale = getattr(self, "output_input_scale", 1.0)
+        if output_input_scale != 1.0:
+            attn_output = attn_output / output_input_scale
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -575,6 +583,25 @@ class DFlashQwen3DecoderLayer(nn.Module):
         return hidden_states, residual
 
 
+def _dflash_late_alloc(vllm_config) -> bool:
+    """Build the draft's vocab-sized embedding / LM head on the meta device.
+
+    VLLM_DFLASH_LATE_HEAD: 1 on, 0 off, auto (default) = on when the target is
+    GGUF-quantized. The draft shares the target's embedding, and its candidate
+    head is filled from the target after the draft layers have shrunk to their
+    final dtype, so allocating two 2.4 GiB tensors up front only raises the load
+    peak (the single-GPU case does not fit it). TP=2 FP8 prod keeps auto -> off.
+    """
+    import os as _os
+
+    v = _os.environ.get("VLLM_DFLASH_LATE_HEAD", "auto").strip().lower()
+    if v in ("1", "true", "on"):
+        return True
+    if v in ("0", "false", "off"):
+        return False
+    return getattr(vllm_config.model_config, "quantization", None) == "gguf"
+
+
 @support_torch_compile
 class DFlashQwen3Model(nn.Module):
     decoder_layer_cls = DFlashQwen3DecoderLayer
@@ -643,11 +670,14 @@ class DFlashQwen3Model(nn.Module):
 
         current_vllm_config = get_current_vllm_config()
 
-        self.embed_tokens = VocabParallelEmbedding(
-            self.config.vocab_size,
-            self.config.hidden_size,
-            prefix=maybe_prefix(prefix, "embed_tokens"),
-        )
+        import contextlib as _ctx
+
+        with torch.device("meta") if _dflash_late_alloc(vllm_config) else _ctx.nullcontext():
+            self.embed_tokens = VocabParallelEmbedding(
+                self.config.vocab_size,
+                self.config.hidden_size,
+                prefix=maybe_prefix(prefix, "embed_tokens"),
+            )
 
         # Masked query slots are fed to the draft as `mask_token_id`. Most DFlash
         # checkpoints will have the mask embedding in the vocabulary embedding table
@@ -1095,16 +1125,23 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         )
 
         logit_scale = getattr(self.config, "logit_scale", 1.0)
-        self.lm_head = ParallelLMHead(
-            self.config.draft_vocab_size,
-            self.config.hidden_size,
-            quant_config=(
-                get_draft_quant_config(vllm_config)
-                if getattr(self.config, "has_own_lm_head", False)
-                else None
-            ),
-            prefix=maybe_prefix(prefix, "lm_head"),
+        import contextlib as _ctx
+
+        _late_head = _dflash_late_alloc(vllm_config) and not getattr(
+            self.config, "has_own_lm_head", False
         )
+        with torch.device("meta") if _late_head else _ctx.nullcontext():
+            self.lm_head = ParallelLMHead(
+                self.config.draft_vocab_size,
+                self.config.hidden_size,
+                quant_config=(
+                    get_draft_quant_config(vllm_config)
+                    if getattr(self.config, "has_own_lm_head", False)
+                    else None
+                ),
+                prefix=maybe_prefix(prefix, "lm_head"),
+            )
+        self._late_head = _late_head
         self.logits_processor = LogitsProcessor(
             self.config.draft_vocab_size, scale=logit_scale
         )
@@ -1239,7 +1276,9 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
             orig_to_new_substr["mask_embedding"] = None
         mapper = WeightsMapper(orig_to_new_substr=orig_to_new_substr)
         loader = AutoWeightsLoader(self)
-        loader.load_weights(model_weights.items(), mapper=mapper)
+        loaded = loader.load_weights(model_weights.items(), mapper=mapper)
+        # Draft loading returns nothing to the model loader, so check here.
+        check_quantized_weights_loaded(self, loaded)
 
     def process_weights_after_loading(self) -> None:
         self.model._build_fused_kv_buffers()

@@ -257,6 +257,7 @@ def test_mamba_align_split_partial_tail_schedule(dcp_world_size: int):
         dcp_world_size=dcp_world_size,
         scheduler_block_size=scheduler_block_size,
         mamba_partial_cache_hit=True,
+        external_hit_reprefill_tokens=0,
         mamba_shared_prefix_checkpoint=False,
         mamba_has_prefill_checkpoint_blocks=False,
     )
@@ -305,14 +306,18 @@ def test_mamba_align_split_when_block_exceeds_scheduling_budget():
         num_hash_lookahead_tokens=0,
         hash_block_size=32,
         mamba_partial_cache_hit=False,
+        external_hit_reprefill_tokens=0,
         mamba_shared_prefix_checkpoint=False,
         mamba_has_prefill_checkpoint_blocks=False,
     )
     req = make_request("0", [0] * prompt_length, 32, sha256)
     split = Scheduler._mamba_block_aligned_split
 
+    # vLLM main returns 0 here (wait for a step that fits the full block).
+    # Tetnic runs the sub-block chunk: 0 reads as cannot-schedule, the cap
+    # recurs, and the request holds its KV forever (ledger T13/T16).
     mock.max_num_scheduled_tokens = block_size
-    assert split(self=mock, request=req, num_new_tokens=token_budget) == 0
+    assert split(self=mock, request=req, num_new_tokens=token_budget) == token_budget
     mock.max_num_scheduled_tokens = token_budget
 
     scheduled_chunks = []
@@ -346,6 +351,7 @@ def test_mamba_align_split_when_block_exceeds_long_prefill_threshold():
         num_hash_lookahead_tokens=0,
         hash_block_size=32,
         mamba_partial_cache_hit=False,
+        external_hit_reprefill_tokens=0,
         mamba_shared_prefix_checkpoint=False,
         mamba_has_prefill_checkpoint_blocks=False,
     )
@@ -1519,10 +1525,12 @@ def test_truncate_computed_blocks_allows_short_mamba_group_only():
     short_full_attention = manager.create_kv_cache_blocks(
         (list(blocks.blocks[0][:1]), list(blocks.blocks[1]))
     )
-    with pytest.raises(AssertionError):
+    # vLLM asserts; tetnic's packed clip CHECK raises IndexError (survives -O).
+    with pytest.raises((AssertionError, IndexError)):
         manager.truncate_computed_blocks(short_full_attention, 4)
 
-    with pytest.raises(AssertionError):
+    # 6 is not a whole mamba page (4): vLLM asserts, tetnic raises ValueError.
+    with pytest.raises((AssertionError, ValueError)):
         manager.truncate_computed_blocks(blocks, 6)
 
     # The lookup result itself is never mutated.
@@ -2061,6 +2069,7 @@ def test_mamba_align_split_stops_at_hash_ready_boundary():
         num_hash_lookahead_tokens=1,
         hash_block_size=hash_block_size,
         mamba_partial_cache_hit=True,
+        external_hit_reprefill_tokens=0,
         mamba_shared_prefix_checkpoint=False,
         mamba_has_prefill_checkpoint_blocks=False,
     )

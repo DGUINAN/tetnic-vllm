@@ -1281,6 +1281,7 @@ def _mamba_align_block_table_kernel(
     seq_lens_stride,
     block_size,
     n_out,
+    n_cols,
     BLOCK: tl.constexpr,
 ):
     """Gather the last `n_out` block-table entries of each request.
@@ -1324,10 +1325,13 @@ def _mamba_align_block_table_kernel(
     start = tl.maximum((seq_len - 1) // block_size, 0)
     offs = tl.arange(0, BLOCK)
     mask = offs < n_out
+    # tetnic (B27f): never read past the table's last column - the dummy context
+    # can ask for more blocks than a small GDN cache has (Xid 43, 2026-09-21)
+    col = tl.minimum(start + offs, n_cols - 1)
     vals = tl.load(
         block_table_ptr
         + req_idx * block_table_stride_0
-        + (start + offs) * block_table_stride_1,
+        + col * block_table_stride_1,
         mask=mask,
         other=0,
     )
@@ -1408,11 +1412,13 @@ def mamba_get_block_table_tensor(
             start_indices = (seq_lens - 1) // kv_cache_spec.block_size
             start_indices = start_indices.clamp(min=0)
             offsets = torch.arange(n_out, device=block_table.device, dtype=torch.int32)
-            return torch.gather(
-                block_table, 1, (start_indices.unsqueeze(1) + offsets).to(torch.int64)
-            )
+            indices_to_gather = (start_indices.unsqueeze(1) + offsets).to(torch.int64)
+            cols = block_table.size(1)
+            if cols > 0:   # tetnic (B27f): stay inside the table
+                indices_to_gather = indices_to_gather.clamp(max=cols - 1)
+            return torch.gather(block_table, 1, indices_to_gather)
         out = block_table.new_empty((num_reqs, n_out))
-        if num_reqs == 0:
+        if num_reqs == 0 or block_table.size(1) == 0:
             return out
         _mamba_align_block_table_kernel[(num_reqs,)](
             out,
@@ -1423,6 +1429,7 @@ def mamba_get_block_table_tensor(
             seq_lens.stride(0),
             kv_cache_spec.block_size,
             n_out,
+            block_table.size(1),
             BLOCK=triton.next_power_of_2(n_out),
         )
         return out

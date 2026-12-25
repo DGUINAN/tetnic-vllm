@@ -608,6 +608,12 @@ class AttentionSpec(KVCacheSpec):
     state_content_bytes: int | None = None
     """C in bytes when packed; None means dense K/V content."""
     kv_head_major_slots: bool = False
+    # tetnic: FORMAT fields dropped by upstream #61452; re-added from
+    # our 3feb83c113 FullAttentionSpec / DFlash draft support.
+    # non_causal: non-causal attention layer (draft/prefill-only).
+    non_causal: bool = False
+    # non_causal_multi_token_decode: decodes multiple query tokens per step (DFlash).
+    non_causal_multi_token_decode: bool = False
     """Whether `num_head_slots` slots are grouped by KV head (`H2ND`: head
     `h`'s K and V slots are adjacent), so every KV head is one contiguous run
     of the page and the page re-shards across TP by byte offset."""
@@ -652,6 +658,45 @@ class AttentionSpec(KVCacheSpec):
             return self.state_content_bytes
         return (self.head_size + self.head_size_v) * get_dtype_size(self.dtype)
 
+
+@dataclass(frozen=True, kw_only=True)
+class CircularBufferSpec(AttentionSpec):
+    """One block per request holding the raw keys of the token group that
+    is still being compressed.
+
+    `block_size` is the ring capacity. It must exceed the compression ratio
+    by the speculative lookahead: a speculative step stores all of its rows,
+    drafts included, before acceptance is known, while the next step still
+    reads the open group\u2019s committed keys from the ring.
+    """
+
+    @property
+    def block_table_token_alignment(self) -> int | None:
+        return None
+
+    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
+        # The ring occupies one block per request for its whole lifetime.
+        del vllm_config
+        return self.page_size_bytes
+
+    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
+        del vllm_config, max_len
+        return 1
+
+    def is_uniform_with_collection(
+        self, kv_cache_specs: dict[str, KVCacheSpec]
+    ) -> bool:
+        return all(
+            isinstance(spec, CircularBufferSpec) for spec in kv_cache_specs.values()
+        )
+
+    @property
+    def prefix_cacheable(self) -> bool:
+        return False
+
+    @property
+    def uses_slot_mapping(self) -> bool:
+        return False
 
 @dataclass(frozen=True, kw_only=True)
 class MLAAttentionSpec(AttentionSpec):
@@ -723,6 +768,28 @@ def get_reusable_prefix_length(
     return token_limit // alignment_tokens * alignment_tokens
 
 
+# tetnic: kept for the tetnic core KV path (scheduler, single_type, kv_core_quiet), which still
+# uses the EAGLE-block-drop form; upstream replaced it with get_reusable_prefix_length (12-03).
+def get_mamba_prefill_checkpoint_position(
+    num_tokens: int,
+    hash_block_size: int,
+    drop_eagle_block: bool,
+    num_hash_lookahead_tokens: int = 0,
+) -> int:
+    """Return the reusable Mamba checkpoint boundary for a prefill."""
+    # Leave tokens for logits recomputation and the checkpoint's hash.
+    # EAGLE's block drop already leaves tokens to recompute.
+    proof_limit = (
+        num_tokens
+        if drop_eagle_block
+        else num_tokens - max(1, num_hash_lookahead_tokens)
+    )
+    checkpoint_position = proof_limit // hash_block_size * hash_block_size
+    if drop_eagle_block:
+        checkpoint_position -= hash_block_size
+    return max(checkpoint_position, 0)
+
+
 def is_mamba_prefill_checkpoint_valid(
     query_start: int,
     query_end: int,
@@ -765,6 +832,7 @@ class KVCacheTensor:
     block_stride: int
     offset: int = 0  # byte offset of layers[0]'s block 0
     host_resident: bool = False
+    backing_id: int = 0  # which pool (backing) this placement lives in; 0 = the single pool
 
 
 class KVCacheGroupRole(StrEnum):
@@ -811,6 +879,10 @@ class KVCacheGroup:
     block_size: int
     # Whether DCP shards the group's token positions across ranks
     dcp_sharded: bool = False
+    # tetnic: whether this group holds draft layers and takes the EAGLE last-block
+    # drop (set by kv_cache_planning). Upstream removed EAGLE block dropping in
+    # #66234; the tetnic core KV path keeps it (12-08 merge).
+    is_eagle_group: bool = False
     # Host groups use the dedicated HiSparse pool; others share the device pool.
     host_resident: bool = False
     # Whether this group is part of the externally transferable KV state.
@@ -889,6 +961,13 @@ class KVCacheGroup:
             self.manager_config, self.block_size, self.dcp_sharded, vllm_config
         )
 
+    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
+        """Bytes of KV state one request at max_model_len holds in this group."""
+        blocks = self.manager_cls.max_allocated_blocks_per_request(
+            self.manager_config, self.block_size, self.dcp_sharded, vllm_config
+        )
+        return blocks * self.page_size_bytes
+
     def max_num_blocks_per_req(
         self, vllm_config: VllmConfig, max_len: int | None = None
     ) -> int:
@@ -918,6 +997,10 @@ class PrefixLookupGroup(NamedTuple):
     manager_config: ManagerConfig
     block_size: int
     group_ids: list[int]
+    use_eagle: bool = False
+    """tetnic: whether the lookup takes the EAGLE last-block drop, which applies
+    to every member since they are looked up jointly. Set by the coordinator.
+    Upstream removed EAGLE block dropping (#66234); the tetnic core keeps it."""
 
     @property
     def manager_cls(self) -> type[SingleTypeKVCacheManager]:
@@ -988,6 +1071,9 @@ class KVCacheConfig:
     kv_tp_replicas: int = 1
     """Consecutive TP ranks holding identical KV for every layer (1: none)."""
 
+    backing_num_blocks: dict[int, int] = field(default_factory=dict)
+    """Per-pool (backing_id) device block counts; empty = one shared pool."""
+
     global_kv_cache_groups: tuple[KVCacheGroup, ...] = field(default=(), repr=False)
     """The kv cache groups of the whole model, holding the layers of every
     pipeline stage; set by planning."""
@@ -1007,8 +1093,20 @@ class KVCacheConfig:
 
     @property
     def max_stage_bytes_per_block(self) -> int:
-        """Bytes per block of the pipeline stage with the largest blocks."""
-        return max(stage.bytes_per_block for stage in self.pipeline_stages)
+        """Bytes per block of the pipeline stage with the largest blocks.
+
+        Standalone planner/test configs have no ``pipeline_stages``. Their
+        tensors still describe the same per-backing allocation, so use their
+        size per addressable block instead of failing on an empty ``max``.
+        """
+        if self.pipeline_stages:
+            return max(stage.bytes_per_block for stage in self.pipeline_stages)
+        if self.kv_cache_tensors:
+            return max(
+                tensor.size // self.num_blocks_of(tensor)
+                for tensor in self.kv_cache_tensors
+            )
+        return max(group.page_size_bytes for group in self.kv_cache_groups)
 
     @cached_property
     def transfer_group_ids(self) -> tuple[int, ...]:
@@ -1096,7 +1194,16 @@ class KVCacheConfig:
 
     def num_blocks_of(self, tensor: KVCacheTensor) -> int:
         """Number of blocks addressable by the pool backing `tensor`."""
-        return self.pool_num_blocks(int(tensor.host_resident))
+        if not tensor.host_resident:
+            return self.backing_num_blocks.get(tensor.backing_id, self.num_blocks)
+        assert self.hisparse_host_num_blocks is not None
+        return self.hisparse_host_num_blocks
+
+    def num_blocks_for_layer(self, layer_name: str) -> int:
+        for tensor in self.kv_cache_tensors:
+            if layer_name in tensor.layers:
+                return self.num_blocks_of(tensor)
+        return self.num_blocks
 
     @cached_property
     def group_id_by_layer(self) -> dict[str, int]:

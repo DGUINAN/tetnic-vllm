@@ -146,7 +146,9 @@ class MambaBase(AttentionLayerBase):
         return MambaManager.layer_config(
             spec,
             enable_prefix_caching=vllm_config.cache_config.enable_prefix_caching,
-            num_speculative_blocks=get_mamba_num_speculative_blocks(vllm_config),
+            num_speculative_blocks=get_mamba_num_speculative_blocks(
+                vllm_config, self.mamba_type
+            ),
             num_prefill_checkpoint_blocks=int(checkpoint_alignment is not None),
             prefill_checkpoint_alignment=checkpoint_alignment,
             prefill_chunk_alignment=self.get_prefill_chunk_alignment(),
@@ -157,11 +159,22 @@ class MambaBase(AttentionLayerBase):
         return get_mamba_attn_backend(self.mamba_type)
 
 
-def get_mamba_num_speculative_blocks(vllm_config: VllmConfig) -> int:
+def get_mamba_num_speculative_blocks(
+    vllm_config: VllmConfig,
+    mamba_type: "MambaAttentionBackendEnum | None" = None,
+) -> int:
     """State blocks each request reserves for draft tokens."""
     # ReplaySSM verifies the whole window off one checkpoint, so it never
     # writes the baseline's per-draft-token state slots.
     if vllm_config.cache_config.use_replayssm:
+        return 0
+    # tetnic: GDN recover_state collects the window from one checkpoint
+    # (gdn_recover_state); those layers reserve no per-draft state blocks.
+    # Original: 3feb83c113 vllm/model_executor/layers/mamba/abstract.py:95-106
+    if (
+        mamba_type is MambaAttentionBackendEnum.GDN_ATTN
+        and vllm_config.cache_config.gdn_recover_state
+    ):
         return 0
     return vllm_config.num_spec_tokens_for_verification
 

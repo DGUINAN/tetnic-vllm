@@ -19,6 +19,7 @@ logger = init_logger(__name__)
 
 RunnerType = Literal["generate", "pooling", "draft"]
 SchedulerPolicy = Literal["fcfs", "priority"]
+AdmissionPolicy = Literal["fcfs", "backfill"]
 
 
 @config
@@ -235,6 +236,19 @@ class SchedulerConfig:
     fits in the KV cache before admitting a new request, rather than only
     checking the first chunk. Prevents over-admission and KV cache thrashing
     with chunked prefill."""
+
+    admission_policy: AdmissionPolicy = "backfill"
+    """What admission does when a waiting request cannot get KV blocks.
+
+    - "fcfs": stop admitting at the first such request (vLLM main).
+    - "backfill": skip it so requests that fit can run; once it has waited
+      `admission_head_age_s`, reserve the blocks it needs so later waiters
+      cannot keep taking them. A request that cannot fit an empty KV cache
+      is finished with an error instead of waiting forever."""
+
+    admission_head_age_s: float = Field(default=2.0, ge=0.0)
+    """With `admission_policy="backfill"`: how long a skipped request waits
+    before its blocks are reserved ahead of later waiters."""
 
     watermark: float = Field(default=0.0, ge=0.0, lt=1.0)
     """Fraction of total KV cache blocks to keep free (the watermark) when

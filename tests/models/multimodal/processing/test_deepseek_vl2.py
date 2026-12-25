@@ -191,6 +191,8 @@ def test_http_rejects_image_preprocessing_over_budget(tmp_path, ocr):
                         in response.json()["error"]["message"]
                     )
 
+from ...utils import build_model_context
+
 
 @pytest.fixture
 def processor():

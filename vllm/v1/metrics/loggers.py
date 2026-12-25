@@ -124,6 +124,9 @@ class LoggingStatLogger(StatLoggerBase):
         # TODO: Make the interval configurable.
         self.prefix_caching_metrics = CachingMetrics()
         self.connector_prefix_caching_metrics = CachingMetrics()
+        # Resumes of preempted requests: PrefixCacheStats keeps them apart
+        # (preempted_*), so the hit rates above never include them.
+        self._resume_prefix = [0, 0, 0, 0]  # local q, h, external q, h
         self.mm_caching_metrics = CachingMetrics()
 
         model_config = self.vllm_config.model_config
@@ -237,11 +240,17 @@ class LoggingStatLogger(StatLoggerBase):
             self.num_preemptions += scheduler_stats.num_preempted_reqs
             self._log_iteration_details(scheduler_stats, engine_idx)
             self.prefix_caching_metrics.observe(scheduler_stats.prefix_cache_stats)
+            pcs = scheduler_stats.prefix_cache_stats
+            self._resume_prefix[0] += pcs.preempted_queries
+            self._resume_prefix[1] += pcs.preempted_hits
 
             if scheduler_stats.connector_prefix_cache_stats is not None:
                 self.connector_prefix_caching_metrics.observe(
                     scheduler_stats.connector_prefix_cache_stats
                 )
+                ccs = scheduler_stats.connector_prefix_cache_stats
+                self._resume_prefix[2] += ccs.preempted_queries
+                self._resume_prefix[3] += ccs.preempted_hits
 
             if scheduler_stats.spec_decoding_stats is not None:
                 self.spec_decoding_logging.observe(scheduler_stats.spec_decoding_stats)
@@ -339,6 +348,11 @@ class LoggingStatLogger(StatLoggerBase):
         if not self.connector_prefix_caching_metrics.empty:
             log_parts.append("External prefix cache hit rate: %.1f%%")
             log_args.append(self.connector_prefix_caching_metrics.hit_rate * 100)
+        lq, lh, eq, eh = self._resume_prefix
+        if lq or eq:
+            log_parts.append("Resume prefix hits: %d local + %d external of %d tokens")
+            log_args.extend([lh, eh, lq])
+            self._resume_prefix = [0, 0, 0, 0]
         if not self.mm_caching_metrics.empty:
             log_parts.append("MM cache hit rate: %.1f%%")
             log_args.append(self.mm_caching_metrics.hit_rate * 100)
@@ -719,6 +733,53 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             counter_connector_prefix_cache_hits, per_engine_labelvalues
         )
 
+        # Resumes of preempted requests (PrefixCacheStats.preempted_*), which
+        # the counters above exclude.
+        self.counter_prefix_cache_preempted_queries = create_metric_per_engine(
+            self._counter_cls(
+                name="vllm:prefix_cache_preempted_queries",
+                documentation=(
+                    "Prefix cache queries of resumed (preempted) requests, in tokens."
+                ),
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
+        self.counter_prefix_cache_preempted_hits = create_metric_per_engine(
+            self._counter_cls(
+                name="vllm:prefix_cache_preempted_hits",
+                documentation=(
+                    "Prefix cache hits of resumed (preempted) requests, in tokens."
+                ),
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
+        self.counter_connector_prefix_cache_preempted_queries = (
+            create_metric_per_engine(
+                self._counter_cls(
+                    name="vllm:external_prefix_cache_preempted_queries",
+                    documentation=(
+                        "External (KV connector) prefix cache queries of resumed "
+                        "(preempted) requests, in tokens."
+                    ),
+                    labelnames=labelnames,
+                ),
+                per_engine_labelvalues,
+            )
+        )
+        self.counter_connector_prefix_cache_preempted_hits = create_metric_per_engine(
+            self._counter_cls(
+                name="vllm:external_prefix_cache_preempted_hits",
+                documentation=(
+                    "External (KV connector) prefix cache hits of resumed "
+                    "(preempted) requests, in tokens."
+                ),
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
+
         #
         # Multi-modal cache
         #
@@ -755,6 +816,31 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         )
         self.counter_num_preempted_reqs = create_metric_per_engine(
             counter_num_preempted_reqs, per_engine_labelvalues
+        )
+
+        counter_admission_skips = self._counter_cls(
+            name="vllm:admission_skips",
+            documentation=(
+                "Cumulative number of times a waiting request was refused KV "
+                "blocks and skipped at admission."
+            ),
+            labelnames=labelnames,
+        )
+        self.counter_admission_skips = create_metric_per_engine(
+            counter_admission_skips, per_engine_labelvalues
+        )
+
+        gauge_admission_head_age = self._gauge_cls(
+            name="vllm:admission_head_age_seconds",
+            documentation=(
+                "Seconds the admission head (the skipped request whose blocks "
+                "are reserved) has waited; 0 when there is none."
+            ),
+            multiprocess_mode="mostrecent",
+            labelnames=labelnames,
+        )
+        self.gauge_admission_head_age = create_metric_per_engine(
+            gauge_admission_head_age, per_engine_labelvalues
         )
 
         counter_prompt_tokens = self._counter_cls(
@@ -1208,12 +1294,24 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                     scheduler_stats.num_kv_fetch_reqs_by_stage.get(stage, 0)
                 )
             self.gauge_kv_cache_usage[engine_idx].set(scheduler_stats.kv_cache_usage)
+            self.counter_admission_skips[engine_idx].inc(
+                scheduler_stats.num_admission_skips
+            )
+            self.gauge_admission_head_age[engine_idx].set(
+                scheduler_stats.admission_head_age_s
+            )
 
             self.counter_prefix_cache_queries[engine_idx].inc(
                 scheduler_stats.prefix_cache_stats.queries
             )
             self.counter_prefix_cache_hits[engine_idx].inc(
                 scheduler_stats.prefix_cache_stats.hits
+            )
+            self.counter_prefix_cache_preempted_queries[engine_idx].inc(
+                scheduler_stats.prefix_cache_stats.preempted_queries
+            )
+            self.counter_prefix_cache_preempted_hits[engine_idx].inc(
+                scheduler_stats.prefix_cache_stats.preempted_hits
             )
 
             labelvalues = self.per_engine_labelvalues[engine_idx]
@@ -1228,6 +1326,12 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 )
                 self.counter_connector_prefix_cache_hits[engine_idx].inc(
                     connector_stats.hits
+                )
+                self.counter_connector_prefix_cache_preempted_queries[
+                    engine_idx
+                ].inc(scheduler_stats.connector_prefix_cache_stats.preempted_queries)
+                self.counter_connector_prefix_cache_preempted_hits[engine_idx].inc(
+                    scheduler_stats.connector_prefix_cache_stats.preempted_hits
                 )
                 for tier, num_tokens in connector_stats.hits_by_source.items():
                     self.counter_prompt_tokens_cached_by_source.labels(

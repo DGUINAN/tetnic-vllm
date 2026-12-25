@@ -117,7 +117,7 @@ from vllm.config.parallel import (
     DistributedExecutorBackend,
     ExpertPlacementStrategy,
 )
-from vllm.config.scheduler import SchedulerPolicy
+from vllm.config.scheduler import AdmissionPolicy, SchedulerPolicy
 from vllm.config.utils import get_field, is_runtime_default, replace
 from vllm.config.vllm import OptimizationLevel, PerformanceMode
 from vllm.config.watermarking import WatermarkConfig
@@ -726,6 +726,8 @@ class EngineArgs:
     )
 
     watermark: float = SchedulerConfig.watermark
+    admission_policy: AdmissionPolicy = SchedulerConfig.admission_policy
+    admission_head_age_s: float = SchedulerConfig.admission_head_age_s
 
     disable_hybrid_kv_cache_manager: bool | None = (
         SchedulerConfig.disable_hybrid_kv_cache_manager
@@ -836,6 +838,7 @@ class EngineArgs:
     )
     replayssm_buffer_len: int = CacheConfig.replayssm_buffer_len
     use_replayssm: bool = CacheConfig.use_replayssm
+    gdn_recover_state: bool = CacheConfig.gdn_recover_state
 
     mamba_backend: MambaBackendEnum = MambaBackendEnum.TRITON
     mamba_ssu_algorithm: MambaSSUAlgorithm | None = None
@@ -874,6 +877,7 @@ class EngineArgs:
 
     kv_offloading_size: float | None = CacheConfig.kv_offloading_size
     kv_offloading_backend: KVOffloadingBackend = CacheConfig.kv_offloading_backend
+    kv_park_size: float = CacheConfig.kv_park_size
     tokens_only: bool = False
 
     shutdown_timeout: int = 0
@@ -1500,11 +1504,15 @@ class EngineArgs:
         )
         cache_group.add_argument("--use-replayssm", **cache_kwargs["use_replayssm"])
         cache_group.add_argument(
+            "--gdn-recover-state", **cache_kwargs["gdn_recover_state"]
+        )
+        cache_group.add_argument(
             "--kv-offloading-size", **cache_kwargs["kv_offloading_size"]
         )
         cache_group.add_argument(
             "--kv-offloading-backend", **cache_kwargs["kv_offloading_backend"]
         )
+        cache_group.add_argument("--kv-park-size", **cache_kwargs["kv_park_size"])
 
         # Model weight offload related configs
         offload_kwargs = get_kwargs(OffloadConfig)
@@ -1872,6 +1880,12 @@ class EngineArgs:
             **scheduler_kwargs["scheduler_reserve_full_isl"],
         )
         scheduler_group.add_argument("--watermark", **scheduler_kwargs["watermark"])
+        scheduler_group.add_argument(
+            "--admission-policy", **scheduler_kwargs["admission_policy"]
+        )
+        scheduler_group.add_argument(
+            "--admission-head-age-s", **scheduler_kwargs["admission_head_age_s"]
+        )
         scheduler_group.add_argument(
             "--prefill-schedule-interval",
             **scheduler_kwargs["prefill_schedule_interval"],
@@ -2460,8 +2474,10 @@ class EngineArgs:
             ),
             replayssm_buffer_len=self.replayssm_buffer_len,
             use_replayssm=self.use_replayssm,
+            gdn_recover_state=self.gdn_recover_state,
             kv_offloading_size=self.kv_offloading_size,
             kv_offloading_backend=self.kv_offloading_backend,
+            kv_park_size=self.kv_park_size,
         )
 
         # TurboQuant and UltraQuant both keep boundary attention layers at the
@@ -2826,6 +2842,8 @@ class EngineArgs:
             pp_microbatch_min_tokens=self.pp_microbatch_min_tokens,
             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,
             watermark=self.watermark,
+            admission_policy=self.admission_policy,
+            admission_head_age_s=self.admission_head_age_s,
             prefill_schedule_interval=self.prefill_schedule_interval,
             enable_prefill_hold=self.enable_prefill_hold,
             prefill_hold_ttft_weight=self.prefill_hold_ttft_weight,

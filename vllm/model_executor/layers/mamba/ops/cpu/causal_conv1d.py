@@ -80,7 +80,12 @@ def causal_conv1d_fn_cpu(
         (int(query_start_loc[idx].item()), int(query_start_loc[idx + 1].item()))
         for idx in range(query_start_loc.shape[0] - 1)
     ]
-    weight = weight.unsqueeze(1)
+    # Compute in f32. This torch fallback runs only on CPUs without AVX512-BF16
+    # (those take the C++ conv), where a bf16 depthwise F.conv1d hits oneDNN's
+    # slow reference path: measured on Zen3, C=8192 T=19 45.9 ms bf16 vs 0.18 ms
+    # via f32; T=2051 170 ms vs 61 ms. f32 accumulation is also more accurate.
+    weight = weight.unsqueeze(1).float()
+    bias_f32 = bias.float() if bias is not None else None
 
     for seq_idx, (bos, eos) in enumerate(seq_begin_end_idx):
         if bos == eos:
@@ -106,11 +111,11 @@ def causal_conv1d_fn_cpu(
                 dtype=seq_x.dtype,
             )
 
-        conv_input = torch.cat([initial_state, seq_x], dim=-1).to(weight.dtype)
+        conv_input = torch.cat([initial_state, seq_x], dim=-1)
         seq_out = F.conv1d(
-            conv_input,
+            conv_input.float(),
             weight,
-            bias,
+            bias_f32,
             padding=0,
             groups=weight.shape[0],
         )

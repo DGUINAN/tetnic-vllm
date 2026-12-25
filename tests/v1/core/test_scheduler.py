@@ -3163,7 +3163,9 @@ def test_prefix_cache_stats_counted_once_for_retried_then_scheduled_request():
 
 def test_scheduler_reset_prefix_cache():
     scheduler = create_scheduler(enable_prefix_caching=True)
-    scheduler.aux_output_connector = Mock(wraps=_aux_output_connector(scheduler))
+    scheduler.aux_output_connector = Mock(
+        wraps=_aux_output_connector(scheduler)
+    )
     requests = create_requests(num_requests=10)
     for request in requests:
         scheduler.add_request(request)
@@ -4661,13 +4663,13 @@ def test_kv_connector_unable_to_allocate(use_ec_connector, ec_role):
         expected_num_scheduled_tokens=NUM_TOKENS - NUM_MATCHED_NEW_TOKENS,
     )
     assert len(scheduler.running) == 1
-    assert len(scheduler.waiting) == 1
+    assert _num_waiting_requests(scheduler) == 1
 
     # All memory should be freed, with one request waiting.
     _step_until_done(scheduler, output, MODEL_RUNNER_OUTPUT)
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == NUM_BLOCKS - 1
     assert len(scheduler.running) == 0
-    assert len(scheduler.waiting) == 1
+    assert _num_waiting_requests(scheduler) == 1
 
     # Just one request should be running.
     output = scheduler.schedule()
@@ -4677,13 +4679,13 @@ def test_kv_connector_unable_to_allocate(use_ec_connector, ec_role):
         expected_num_scheduled_tokens=NUM_TOKENS - NUM_MATCHED_NEW_TOKENS,
     )
     assert len(scheduler.running) == 1
-    assert len(scheduler.waiting) == 0
+    assert _num_waiting_requests(scheduler) == 0
 
     # All memory should be freed, with no requests waiting / running.
     _step_until_done(scheduler, output, MODEL_RUNNER_OUTPUT)
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == NUM_BLOCKS - 1
     assert len(scheduler.running) == 0
-    assert len(scheduler.waiting) == 0
+    assert _num_waiting_requests(scheduler) == 0
 
 
 @pytest.mark.parametrize("is_async", [False, True])
@@ -4773,10 +4775,10 @@ def test_kv_connector_handles_preemption(is_async, use_ec_connector, ec_role):
         expected_num_scheduled_tokens=1,
     )
     assert len(scheduler.running) == 1
-    assert len(scheduler.waiting) == 1
+    assert _num_waiting_requests(scheduler) == 1
     _ = scheduler.update_from_output(output, MODEL_RUNNER_OUTPUT)
     assert len(scheduler.running) == 1
-    assert len(scheduler.waiting) == 1
+    assert _num_waiting_requests(scheduler) == 1
 
     # Only 1 can be scheduled - 4th (and last token).
     output = scheduler.schedule()
@@ -4786,7 +4788,7 @@ def test_kv_connector_handles_preemption(is_async, use_ec_connector, ec_role):
         num_requests=0,
         expected_num_scheduled_tokens=1,
     )
-    assert len(scheduler.waiting) == 1
+    assert _num_waiting_requests(scheduler) == 1
     assert len(scheduler.running) == 1
     _ = scheduler.update_from_output(output, MODEL_RUNNER_OUTPUT)
     assert len(scheduler.running) == 0
@@ -4815,14 +4817,14 @@ def test_kv_connector_handles_preemption(is_async, use_ec_connector, ec_role):
         expected_num_scheduled_tokens=1,
     )
     assert len(scheduler.running) == 1
-    assert len(scheduler.waiting) == 0
+    assert _num_waiting_requests(scheduler) == 0
     # A resumed (previously preempted) request is emitted as a
     # NewRequestData rather than a cached request.
     assert output.scheduled_cached_reqs.num_reqs == 0
     assert len(output.scheduled_new_reqs) == 1
     _ = scheduler.update_from_output(output, MODEL_RUNNER_OUTPUT)
     assert len(scheduler.running) == 1
-    assert len(scheduler.waiting) == 0
+    assert _num_waiting_requests(scheduler) == 0
 
     # Only 1 can be scheduled - 4th (and last token).
     output = scheduler.schedule()
@@ -5737,6 +5739,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     scheduler.finished_req_ids_dict = None
     scheduler.aux_output_connector = None
     scheduler.grammar_compile_error_reqs = {}
+    scheduler.admission_reject_reqs = set()
     scheduler.encoder_cache_mismatch_reqs = set()
     scheduler.dropped_streaming_updates = []
     scheduler.vllm_config = Mock()
@@ -6703,7 +6706,7 @@ def test_ec_connector_unable_to_allocate(use_kv_connector):
     scheduled_tokens = output.num_scheduled_tokens[scheduler.running[0].request_id]
     assert scheduled_tokens == NUM_TOKENS
     assert len(scheduler.running) == 1
-    assert len(scheduler.waiting) == 1
+    assert _num_waiting_requests(scheduler) == 1
 
     # Should have called update_state_after_alloc for external load
     scheduler.ec_connector.update_state_after_alloc.assert_called_with(
@@ -6715,14 +6718,14 @@ def test_ec_connector_unable_to_allocate(use_kv_connector):
     _step_until_done(scheduler, output, MODEL_RUNNER_OUTPUT)
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == NUM_BLOCKS - 1
     assert len(scheduler.running) == 0
-    assert len(scheduler.waiting) == 1
+    assert _num_waiting_requests(scheduler) == 1
 
     # Just one request should be running.
     output = scheduler.schedule()
     scheduled_tokens = output.num_scheduled_tokens[scheduler.running[0].request_id]
     assert scheduled_tokens == NUM_TOKENS
     assert len(scheduler.running) == 1
-    assert len(scheduler.waiting) == 0
+    assert _num_waiting_requests(scheduler) == 0
 
     # update_state_after_alloc should be called for loading external cache
     scheduler.ec_connector.update_state_after_alloc.assert_called_with(
@@ -6734,7 +6737,7 @@ def test_ec_connector_unable_to_allocate(use_kv_connector):
     _step_until_done(scheduler, output, MODEL_RUNNER_OUTPUT)
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == NUM_BLOCKS - 1
     assert len(scheduler.running) == 0
-    assert len(scheduler.waiting) == 0
+    assert _num_waiting_requests(scheduler) == 0
 
 
 @pytest.mark.parametrize("cache_exist", ["local", "connector_only", "no_where"])
@@ -11016,6 +11019,11 @@ def test_diffusion_scheduler_defers_a_read_with_every_step_in_flight():
     assert set(scheduler.schedule().num_scheduled_tokens) == {"gen"}
 
 
+@pytest.mark.skipif(
+    torch.cuda.device_count() < 3,
+    reason="ParallelConfig validation needs pipeline_parallel_size=3 GPUs",
+)
+@pytest.mark.usefixtures("diffusion_model_runner")
 def test_diffusion_read_deferral_keeps_a_longer_pp_wait():
     scheduler = _diffusion_scheduler(pipeline_parallel_size=3)
     read = _diffusion_request(

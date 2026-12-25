@@ -98,7 +98,7 @@ class Segment(NamedTuple):
         )
 
 
-@dataclass(slots=True)
+@dataclass
 class ChunkResult:
     segments: list[Segment]
     reasoning_token_count: int

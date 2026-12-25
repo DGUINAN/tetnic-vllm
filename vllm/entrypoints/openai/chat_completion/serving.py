@@ -11,6 +11,7 @@ from typing import Any, Final, cast
 
 from fastapi import Request
 
+from vllm.entrypoints.openai.chat_completion import prefix_boundary
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
@@ -151,6 +152,7 @@ class OpenAIServingChat(GenerateBaseServing):
 
         self.online_renderer = online_renderer
         self.response_role = response_role
+        self._prefix_boundary = prefix_boundary.GenerationSuffixBoundary()
         self.enable_log_outputs = enable_log_outputs
         self.enable_log_deltas = enable_log_deltas
 
@@ -365,6 +367,24 @@ class OpenAIServingChat(GenerateBaseServing):
                     max_tokens,
                     self.default_sampling_params,
                 )
+                if prefix_boundary.enabled():
+                    # The server's chat template settings live on the renderer since the
+                    # upstream renderer refactor; the serving class no longer holds them.
+                    tpl_cfg = self.online_renderer.chat_template_config
+                    boundary = self._prefix_boundary(
+                        tokenizer,
+                        prompt_token_ids,
+                        request.chat_template
+                        if (request.chat_template
+                            and tpl_cfg.trust_request_chat_template)
+                        else tpl_cfg.chat_template,
+                        chat_template_kwargs,
+                    )
+                    if boundary:
+                        sampling_params.extra_args = {
+                            **(sampling_params.extra_args or {}),
+                            prefix_boundary.EXTRA_ARGS_KEY: boundary,
+                        }
 
             self._log_inputs(
                 sub_request_id,
@@ -379,6 +399,7 @@ class OpenAIServingChat(GenerateBaseServing):
                 else await self._get_trace_headers(raw_request.headers)
             )
             session_id = self._get_session_id(request, raw_request)
+            access_key_id = self._get_access_key_id(request)
 
             if isinstance(sampling_params, BeamSearchParams):
                 generator = self.beam_search(
@@ -388,6 +409,7 @@ class OpenAIServingChat(GenerateBaseServing):
                     lora_request=lora_request,
                     trace_headers=trace_headers,
                     session_id=session_id,
+                    access_key_id=access_key_id,
                     priority=self._get_priority(request, raw_request),
                     data_parallel_rank=data_parallel_rank,
                 )
@@ -401,6 +423,7 @@ class OpenAIServingChat(GenerateBaseServing):
                     priority=self._get_priority(request, raw_request),
                     data_parallel_rank=data_parallel_rank,
                     session_id=session_id,
+                    access_key_id=access_key_id,
                     **self._engine_reasoning_kwargs(
                         request, parser, chat_template_kwargs, prompt_token_ids
                     ),

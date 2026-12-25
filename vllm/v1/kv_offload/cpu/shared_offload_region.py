@@ -393,8 +393,27 @@ class SharedOffloadRegion:
 
         if rank is not None:
             _t0 = time.perf_counter()
-            for offset, length in self.iter_worker_slot_ranges():
-                populate_write_fn(self.mmap_obj, offset, length)
+            for chunk, (offset, length) in enumerate(self.iter_worker_slot_ranges()):
+                # Clamp to the file size: a range extending past EOF makes
+                # madvise(MADV_POPULATE_WRITE) fail with EFAULT.
+                if offset + length > self.total_size_bytes:
+                    length = max(0, self.total_size_bytes - offset)
+                if length <= 0:
+                    break
+                try:
+                    populate_write_fn(self.mmap_obj, offset, length)
+                except OSError as e:
+                    logger.warning(
+                        "Skipping offload region pre-fault from chunk %d "
+                        "(offset=%d, len=%d, total=%d): %s; pages will be "
+                        "faulted lazily on first use",
+                        chunk,
+                        offset,
+                        length,
+                        self.total_size_bytes,
+                        e,
+                    )
+                    break
             logger.debug(
                 "MADV_POPULATE_WRITE loop: %d chunks in %.3f s",
                 self.num_chunks,
@@ -402,7 +421,14 @@ class SharedOffloadRegion:
             )
         else:
             _t0 = time.perf_counter()
-            populate_write_fn(self.mmap_obj, 0, self.total_size_bytes)
+            try:
+                populate_write_fn(self.mmap_obj, 0, self.total_size_bytes)
+            except OSError as e:
+                logger.warning(
+                    "Skipping whole-region offload pre-fault: %s; pages will "
+                    "be faulted lazily on first use",
+                    e,
+                )
             logger.debug(
                 "MADV_POPULATE_WRITE entire region: %.3f s",
                 time.perf_counter() - _t0,

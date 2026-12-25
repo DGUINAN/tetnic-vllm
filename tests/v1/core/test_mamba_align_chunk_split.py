@@ -29,7 +29,11 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.kv_cache_utils import (
+    get_group_id,
+    get_request_block_hasher,
+    init_none_hash,
+)
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -100,9 +104,11 @@ def test_mamba_prefill_checkpoint_valid(
 
 def _make_hybrid_kv_cache_manager(
     num_prefill_checkpoint_blocks: int = 0,
+    retention_interval: int | None = None,
     num_hash_lookahead_tokens: int = 0,
 ) -> KVCacheManager:
     config = KVCacheConfig(
+        prefix_cache_retention_interval=retention_interval,
         num_blocks=10000,
         kv_cache_tensors=[],
         kv_cache_groups=[
@@ -149,6 +155,7 @@ def _split(
     partial_hit: bool = False,
     num_prefill_checkpoint_blocks: int = 0,
     max_num_scheduled_tokens: int = 16384,
+    reprefill_tokens: int = 0,
     num_hash_lookahead_tokens: int = 0,
 ) -> int:
     """Call the real `Scheduler._mamba_block_aligned_split` on a stub self."""
@@ -158,8 +165,10 @@ def _split(
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         max_num_scheduled_tokens=max_num_scheduled_tokens,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
+        _step_prefill_cap=0,
         # `prefix_match_unit` finer than the block size (#46384).
         mamba_partial_cache_hit=partial_hit,
+        external_hit_reprefill_tokens=reprefill_tokens,
         mamba_shared_prefix_checkpoint=False,
         hash_block_size=ATTN_BLOCK_SIZE,
         mamba_has_prefill_checkpoint_blocks=(num_prefill_checkpoint_blocks > 0),
@@ -234,7 +243,11 @@ def test_lookahead_keeps_the_trailing_cache_boundary() -> None:
 
 
 def _run_chunked_prefill(
-    manager: KVCacheManager, request: Request, budgets: list[int], **split_kwargs
+    manager: KVCacheManager,
+    request: Request,
+    budgets: list[int],
+    reprefill_tokens: int = 0,
+    **split_kwargs,
 ) -> dict[int, int]:
     """Prefill `request`, one step per entry in `budgets`.
 
@@ -254,7 +267,10 @@ def _run_chunked_prefill(
             break
         budget = budgets[step] if step < len(budgets) else request.num_tokens
         num_new = _split(
-            request, min(request.num_tokens - computed, budget), **split_kwargs
+            request,
+            min(request.num_tokens - computed, budget),
+            reprefill_tokens=reprefill_tokens,
+            **split_kwargs,
         )
         if num_new == 0:
             continue
@@ -441,6 +457,149 @@ def test_junction_stop_is_floored_to_the_block_grid(resume_at: int) -> None:
     )
     assert resume_at + num_new == junction // MAMBA_BLOCK_SIZE * MAMBA_BLOCK_SIZE
 
+
+# --- tetnic-only tests carried over from our side of the 12-04 vLLM merge ---
+
+
+REPREFILL = 2 * MAMBA_BLOCK_SIZE
+
+
+RESUME_PROMPT = 10 * MAMBA_BLOCK_SIZE + 2
+
+
+RESUME_AT = 8 * MAMBA_BLOCK_SIZE
+
+
+def test_external_resume_boundary() -> None:
+    from vllm.v1.core.kv_cache_coordinator import external_resume_boundary
+
+    assert external_resume_boundary(RESUME_PROMPT, 0, MAMBA_BLOCK_SIZE) == 0
+    assert (
+        external_resume_boundary(RESUME_PROMPT, REPREFILL, MAMBA_BLOCK_SIZE)
+        == RESUME_AT
+    )
+    # Prompt shorter than the tail: no resume point, never negative.
+    assert external_resume_boundary(1000, REPREFILL, MAMBA_BLOCK_SIZE) == 0
+
+
+def test_split_stops_at_external_resume_boundary() -> None:
+    (request,) = create_requests(
+        1, num_tokens=RESUME_PROMPT, block_size=ATTN_BLOCK_SIZE
+    )
+    request.num_computed_tokens = 7 * MAMBA_BLOCK_SIZE
+    budget = 3 * MAMBA_BLOCK_SIZE
+    assert _split(request, budget, use_eagle=False) == budget
+    assert (
+        _split(request, budget, use_eagle=False, reprefill_tokens=REPREFILL)
+        == RESUME_AT - request.num_computed_tokens
+    )
+    # Already past it: no effect.
+    request.num_computed_tokens = RESUME_AT
+    assert _split(
+        request, budget, use_eagle=False, reprefill_tokens=REPREFILL
+    ) == _split(request, budget, use_eagle=False)
+
+
+@pytest.mark.parametrize("reprefill", [0, REPREFILL])
+def test_sparse_retention_keeps_state_at_external_resume_boundary(
+    reprefill: int,
+) -> None:
+    """Latest-only retention keeps just the replay boundaries. With a host
+    tier that re-prefills a tail, a GDN state must also be materialized and
+    hashed where the capped external hit ends, or that hit is always 0."""
+    manager = _make_hybrid_kv_cache_manager(retention_interval=0)
+    manager.coordinator.external_hit_reprefill_tokens = reprefill
+    (request,) = create_requests(
+        1, num_tokens=RESUME_PROMPT, block_size=ATTN_BLOCK_SIZE
+    )
+    state_at = _run_chunked_prefill(
+        manager, request, [3 * MAMBA_BLOCK_SIZE] * 8, reprefill_tokens=reprefill
+    )
+    assert request.num_computed_tokens == RESUME_PROMPT
+    _count_cached_boundary_states(manager, request, state_at)
+    # Superseded states retire from the request but stay hashed in the pool
+    # (free-but-cached); that is where a later lookup finds them.
+    mamba = manager.coordinator.single_type_managers[MAMBA_GROUP_ID]
+    hashed = {
+        b.block_hash_num_tokens: b
+        for b in mamba.block_pool.blocks
+        if b.block_hash is not None
+        and get_group_id(b.block_hash) == MAMBA_GROUP_ID
+    }
+    assert (RESUME_AT in hashed) == bool(reprefill), sorted(hashed)
+    if reprefill:
+        # The slot holds the state its hash claims (the chunk ended there).
+        assert state_at[hashed[RESUME_AT].block_id] == RESUME_AT
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_one_eviction_never_costs_the_whole_hybrid_hit(deferred: bool) -> None:
+    """A GDN state retired mid-request used to sit at the LRU front, ahead of
+    the FA prefix it completes, so the first eviction under pressure took it
+    and the hit fell to 0 with the FA prefix still cached (T14). Freed as one
+    chain tail-first, one eviction costs one tail block at most."""
+    manager = _make_hybrid_kv_cache_manager(retention_interval=0)
+    pool = manager.block_pool
+    (request,) = create_requests(
+        1, num_tokens=RESUME_PROMPT, block_size=ATTN_BLOCK_SIZE
+    )
+    _run_chunked_prefill(manager, request, [3 * MAMBA_BLOCK_SIZE] * 8)
+    for _ in range(3):  # decode: the prompt-boundary state retires
+        request.append_output_token_ids(1)
+        manager.allocate_slots(request, 1, num_lookahead_tokens=NUM_SPEC)
+        request.num_computed_tokens += 1
+    if deferred:  # the connector path: pop now, free after the fence
+        pool.free_blocks(reversed(manager.pop_blocks_for_free(request)))
+    else:
+        manager.free(request)
+
+    def hit() -> int:
+        (again,) = create_requests(
+            1, num_tokens=RESUME_PROMPT, block_size=ATTN_BLOCK_SIZE
+        )
+        return manager.get_computed_blocks(again)[1]
+
+    full = hit()
+    assert full > 0
+    unhashed = sum(
+        1
+        for b in pool.blocks
+        if b.ref_cnt == 0 and b.block_hash is None and not b.is_null
+    )
+    pool.get_new_blocks(unhashed + 1)  # evicts exactly one cached block
+    assert hit() >= full - MAMBA_BLOCK_SIZE
+
+
+def test_external_tokens_count_mamba_state_page() -> None:
+    """A connector-loaded prefix takes its own Mamba state page before the
+    running state is allocated. The admission need must count it, or a full
+    pool is overdrawn by one page per Mamba group (ledger T19)."""
+    manager = _make_hybrid_kv_cache_manager()
+    pool = manager.block_pool
+    external = 3 * MAMBA_BLOCK_SIZE
+    (request,) = create_requests(
+        1, num_tokens=external + MAMBA_BLOCK_SIZE + 7, block_size=ATTN_BLOCK_SIZE
+    )
+    needs = manager.coordinator.get_num_blocks_to_allocate_per_manager(
+        request_id=request.request_id,
+        num_tokens=request.num_tokens + NUM_SPEC,
+        new_computed_blocks=manager.empty_kv_cache_blocks.blocks,
+        num_encoder_tokens=0,
+        total_computed_tokens=external,
+        num_local_computed_tokens=0,
+        num_tokens_main_model=request.num_tokens,
+    )
+    free_before = pool.get_num_free_blocks()
+    assert (
+        manager.allocate_slots(
+            request,
+            request.num_tokens - external,
+            num_lookahead_tokens=NUM_SPEC,
+            num_external_computed_tokens=external,
+        )
+        is not None
+    )
+    assert free_before - pool.get_num_free_blocks() == sum(needs)
 
 @dataclass(frozen=True)
 class PrefillSplitSpec:

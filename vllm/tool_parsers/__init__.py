@@ -207,6 +207,10 @@ _TOOL_PARSERS_TO_REGISTER = {
         "pythonic_tool_parser",
         "PythonicToolParser",
     ),
+    "spark25": (
+        "spark2_5_tool_parser",
+        "Spark2_5ToolParser",
+    ),
     "qwen3_coder": (
         "qwen3_engine_tool_parser",
         "Qwen3EngineToolParser",

@@ -99,7 +99,7 @@ class FinishReason(enum.IntEnum):
         return FINISH_REASON_STRINGS[self.value]
 
 
-@dataclass(slots=True)
+@dataclass
 class PrefixHashConfig:
     """What a frontend needs to compute a request's prompt block hashes itself
     (see `EngineCoreRequest.block_hashes`)."""
@@ -274,6 +274,9 @@ class EngineCoreRequest(
     abort_immediately: bool = False
 
     session_id: str | None = None
+    # Owning access-key id, threaded like session_id. Parking requires
+    # both; cache_salt is client-supplied and never derived from it.
+    access_key_id: str | None = None
     kv_hints: KvHintsEnvelope | None = None
 
     # Prompt block hashes computed by the frontend with the engine's

@@ -196,6 +196,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
     dots3_note="Dots3NoteConfig",
     ergo="ErgoConfig",
     k3_dspark="K3DSparkConfig",
+    spark2_5="Spark2_5Config",
     funaudiochat="FunAudioChatConfig",
     hy_v4="HYV4Config",
     hy_v4_vl="HYV4VLConfig",
@@ -1744,3 +1745,15 @@ def _maybe_retrieve_max_pos_from_hf(model, revision, **kwargs) -> int:
         )
 
     return max_position_embeddings
+
+
+# Tetnic: the GGUF plugin (vllm_gguf_plugin.config_parser) resolves model_type ->
+# architecture via transformers' MODEL_FOR_CAUSAL_LM_MAPPING_NAMES. Model types we
+# register only in vLLM's own map (e.g. spark2_5) would then raise
+# "Can't get gguf config for <type>" on GGUF load even though the HF config declares
+# architectures. Register ours into the transformers mapping so GGUF loads resolve.
+from transformers.models.auto.modeling_auto import (  # noqa: E402
+    MODEL_FOR_CAUSAL_LM_MAPPING_NAMES as _M4CLM,
+)
+
+_M4CLM.setdefault("spark2_5", "Spark2_5ForCausalLM")

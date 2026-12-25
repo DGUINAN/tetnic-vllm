@@ -265,6 +265,55 @@ def _bincount_kernel(
         )
 
 
+def _triton_atomics_supported(device: torch.device) -> bool:
+    # Triton emits atomics with .acq_rel/.relaxed, which ptxas accepts only
+    # from sm_70. Pascal (sm_6x) takes the torch path below.
+    if device.type != "cuda":
+        return True
+    return torch.cuda.get_device_capability(device) >= (7, 0)
+
+
+def _bincount_torch(
+    idx_long: torch.Tensor,
+    all_token_ids: torch.Tensor,
+    prompt_len: torch.Tensor,
+    prefill_len: torch.Tensor,
+    prompt_bin_mask: torch.Tensor,
+    output_bin_counts: torch.Tensor,
+    max_prefill_len: int,
+) -> None:
+    """Same result as `_bincount_kernel`, from scatter ops (no host sync).
+
+    Output counts use `index_put_(accumulate=True)` like the kernel's
+    atomic_add. Rows that repeat a request carry the same prompt, so their
+    prompt bits are equal and a plain copy matches the kernel's atomic_or.
+    """
+    if max_prefill_len <= 0 or idx_long.numel() == 0:
+        return
+    n = idx_long.numel()
+    vocab = output_bin_counts.shape[1]
+    words = prompt_bin_mask.shape[1]
+    dev = all_token_ids.device
+    toks = all_token_ids.index_select(0, idx_long)[:, :max_prefill_len].long()
+    pos = torch.arange(toks.shape[1], device=dev).unsqueeze(0)
+    plen = prompt_len.index_select(0, idx_long).long().unsqueeze(1)
+    pfl = prefill_len.index_select(0, idx_long).long().unsqueeze(1)
+    in_prompt = pos < plen
+    in_output = (pos >= plen) & (pos < pfl)
+    safe = torch.where(in_prompt | in_output, toks, 0).clamp_(0, vocab - 1)
+
+    counts = torch.zeros((n, vocab), dtype=output_bin_counts.dtype, device=dev)
+    counts.scatter_add_(1, safe, in_output.to(counts.dtype))
+    output_bin_counts.index_put_((idx_long,), counts, accumulate=True)
+
+    present = torch.zeros((n, words * 32), dtype=torch.int32, device=dev)
+    present.scatter_reduce_(1, safe, in_prompt.to(torch.int32), reduce="amax")
+    shifts = torch.arange(32, device=dev, dtype=torch.int64)
+    bits = (present.view(n, words, 32).to(torch.int64) << shifts).sum(-1)
+    bits = torch.where(bits >= 2**31, bits - 2**32, bits).to(torch.int32)
+    prompt_bin_mask.index_copy_(0, idx_long, bits)
+
+
 def bincount(
     expanded_idx_mapping: torch.Tensor,
     all_token_ids: torch.Tensor,
@@ -278,6 +327,17 @@ def bincount(
     idx_long = expanded_idx_mapping.long()
     prompt_bin_mask.index_fill_(0, idx_long, 0)
     output_bin_counts.index_fill_(0, idx_long, 0)
+    if not _triton_atomics_supported(all_token_ids.device):
+        _bincount_torch(
+            idx_long,
+            all_token_ids,
+            prompt_len,
+            prefill_len,
+            prompt_bin_mask,
+            output_bin_counts,
+            max_prefill_len,
+        )
+        return
     num_tokens = expanded_idx_mapping.shape[0]
     BLOCK_SIZE = 1024
     num_blocks = triton.cdiv(max_prefill_len, BLOCK_SIZE)

@@ -1,0 +1,51 @@
+tetnic-vllm
+Copyright 2026 Daniel Guinan
+
+This product includes software from the vLLM project
+(https://github.com/vllm-project/vllm), licensed under the Apache
+License, Version 2.0. vLLM is the git ancestor of this repository.
+Pulls from vLLM main stay fetch-only; they are not a GitHub fork
+relationship.
+
+Portions of this product are derived from 1Cat-vLLM
+(https://github.com/1CatAI/1Cat-vLLM), licensed under the Apache
+License, Version 2.0. 1Cat is a maintainer alignment source, not a
+git ancestor. Do not merge 1Cat into this tree. Alignment uses a
+separate clone.
+
+csrc/sm70_prod/ vendors the SM70 production kernel set 2026-12-14
+(release item 2 / DECISIONS G1): the TurboMind
+SM70 FP8/FP16 GEMM core and the tile-runtime custom all-reduce from
+1Cat-vLLM commit 949728e891 (Apache-2.0; the TurboMind kernels are
+themselves adapted from LMDeploy, Copyright (c) OpenMMLab, Apache-2.0),
+and the SM70 Split-D dense prefill kernel from the pinned fork
+zhinianqin/flash-attention-v100 commit
+c2eda5e6115b98c3ba4bfd181570668742eece22 (BSD 3-Clause, Copyright
+(c) 2024 Tri Dao / 2025 D. Skryabin) with 1Cat's patches applied.
+Per-component origin, commit, license, and changes:
+csrc/sm70_prod/*/TETNIC.md.
+
+The FlashAttention-V100 kernel tree under flash-attention-v100/
+includes software Copyright (c) 2025 D.Skryabin, licensed under the
+BSD 3-Clause License. See flash-attention-v100/LICENSE and
+flash-attention-v100/sm70_grouped_long/LICENSE.
+
+vllm/third_party/flash_qla/ is FlashQLA, Copyright (c) 2026 The Qwen team,
+Alibaba Group, licensed under the MIT License (see
+vllm/third_party/flash_qla/LICENSE), as carried by 1Cat-vLLM; vendored
+2026-09-27 (see vllm/third_party/flash_qla/TETNIC.md).
+
+Portions of csrc/strata are derived from Strata (https://github.com/Niko1221/Strata),
+commit fb58e0d, licensed under the MIT License (csrc/strata/LICENSE), which in turn
+contains code derived from llama.cpp / ggml (MIT, csrc/strata/formats/ggml/LICENSE).
+Per-segment provenance and changes: csrc/strata/*/TETNIC.md.
+
+tools/gguf-plugin-patches/0003- and 0004- (PTQ1_0 / GGUF type 143
+ternary dequant, GEMV, and the prism.hadamard runtime) are derived
+from PrismML's prism-llama.cpp (https://github.com/PrismML-Eng/llama.cpp),
+commit f70247610, licensed under the MIT License (its LICENSE,
+"Copyright (c) 2023-2026 The ggml authors"): the block layout, the
+dequant arithmetic, and the Hadamard rotate/restore convention from the
+reference dequantize_row_ptq1_0 (ggml-quants.c). The parity test
+(test_ptq1_0.py in those patches) is a numpy port of that reference,
+verified bit-exact.

@@ -15,11 +15,36 @@ from vllm.model_executor.models.qwen3_dflash2 import (
     _score_edges_reference,
 )
 from vllm.platforms import current_platform
+from vllm.v1.attention.backends._v100_main_compat import uses_dflash_selector_engine
 from vllm.v1.watermarking.gumbel import GumbelWatermarker
 from vllm.v1.watermarking.spec_decode import DraftWatermarker
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
+
+
+def test_uses_dflash_selector_engine_from_selector_top_k():
+    # Cycle 7b FA-V100 shim imported this from spec_decode.utils (missing)
+    # and always returned False, so grouped-verify never saw selector target.
+    dflash2 = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            method="dflash",
+            draft_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(dflash_config={"selector_top_k": 16})
+            ),
+        )
+    )
+    dflash1 = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            method="dflash",
+            draft_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(dflash_config={})
+            ),
+        )
+    )
+    assert uses_dflash_selector_engine(dflash2)
+    assert not uses_dflash_selector_engine(dflash1)
+    assert not uses_dflash_selector_engine(SimpleNamespace(speculative_config=None))
 
 
 @pytest.mark.parametrize("block_size", [5, 8])
@@ -190,6 +215,18 @@ def test_beam_fused_context_kv(rows, heads):
 @pytest.mark.parametrize("cache_dtype", ["fp8_e4m3", "fp8_e5m2"])
 def test_beam_fp8_context_cache_matches_backend_and_replays(rows, cache_dtype):
     """Quantize rounded context K/V with each layer's live scales and slot mask."""
+    # tetnic (2026-10-31 merge, progress-reports/TEST-CHANGES.md):
+    # - fp8_e4m3: Triton has no fp8e4nv before sm89; V100 (sm70) cannot run it.
+    # - fp8_e5m2 on sm70: the reference op cannot run here. The 1Cat-built
+    #   reshape_and_cache_flash writes NOTHING for bf16 K/V into an fp8 cache
+    #   on SM70 (fp16 is exact); it now raises (test_sm70_cache_op_guard.py).
+    #   tetnic runs float16 on V100 and its draft is qwen3_dflash2 with INT8
+    #   KV, not this beam bf16 path.
+    major_minor = torch.cuda.get_device_capability()
+    if cache_dtype == "fp8_e4m3" and major_minor < (8, 9):
+        pytest.skip("fp8e4nv needs sm89+ (Triton); tetnic V100 is sm70")
+    if cache_dtype == "fp8_e5m2" and major_minor == (7, 0):
+        pytest.skip("sm70: 1Cat cache op has no bf16->fp8 path (reference unavailable)")
     from vllm import _custom_ops as ops
     from vllm.models.common.ops.draft_context_kv import store_context_kv
 

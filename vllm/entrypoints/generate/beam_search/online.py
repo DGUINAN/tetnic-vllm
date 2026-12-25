@@ -38,6 +38,7 @@ class BeamSearchOnlineMixin(ABC):
         lora_request: LoRARequest | None = None,
         trace_headers: Mapping[str, str] | None = None,
         session_id: str | None = None,
+        access_key_id: str | None = None,
         priority: int = 0,
         data_parallel_rank: int | None = None,
     ) -> AsyncGenerator[RequestOutput, None]:
@@ -108,6 +109,7 @@ class BeamSearchOnlineMixin(ABC):
                             lora_request=lora_request_item,
                             trace_headers=trace_headers,
                             session_id=session_id,
+                            access_key_id=access_key_id,
                             priority=priority,
                             data_parallel_rank=data_parallel_rank,
                         )

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import os
 import weakref
 from bisect import bisect_right
 from collections.abc import (
@@ -443,7 +444,14 @@ class SupportsMultiModal(SupportsMultiModalEmbeddings, Protocol):
         # through the offloader. Do it here, at the same construction stage,
         # so offloaded tower weights are never allocated on the device.
         offloader = get_offloader()
-        if auto_offload and offloader.supports_tower_offload:
+        if os.environ.get("VLLM_MM_TOWER_STAGED", "0") == "1":
+            from vllm.model_executor.offloader.uva import stage_tower_module_lists
+
+            for name in children_names:
+                module = attrgetter(name)(self)
+                if not isinstance(module, StageMissingLayer):
+                    stage_tower_module_lists(module, prefix=name)
+        elif auto_offload and offloader.supports_tower_offload:
             for name in children_names:
                 modules = (module for module in [attrgetter(name)(self)])
                 offloader.wrap_modules(modules, prefix=name)

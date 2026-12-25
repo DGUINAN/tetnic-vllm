@@ -1,0 +1,28 @@
+# Model math: router, DeltaNet, QSA attention + indexer, hyper-connection, PLE, rope, KV formats, verify, sampler (sampler is IGNORE: vLLM samples).
+file(GLOB _cu CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cu)
+file(GLOB _cpp CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp)
+# tetnic 2026-12-09: fused_gr.cu (the hyper-connection read) once per model shape, a row of
+# include/strata/prefill/shapes.def, in namespace strata::kernels::gr_<ns>; src/fused_gr_dispatch.cpp forwards the API.
+list(FILTER _cu EXCLUDE REGEX "/fused_gr\\.cu$")
+file(STRINGS ${STRATA_ROOT}/include/strata/prefill/shapes.def _gr_rows REGEX "^STRATA_PF_SHAPE\\(")
+set(_gr_objs)
+foreach(_row IN LISTS _gr_rows)
+  string(REGEX MATCH "\\(([^)]*)\\)" _m "${_row}")
+  string(REGEX REPLACE "[ \t]" "" _args "${CMAKE_MATCH_1}")
+  string(REPLACE "," ";" _a "${_args}")
+  list(GET _a 0 _ns)
+  list(GET _a 1 _n)
+  list(GET _a 2 _lr)
+  add_library(strata_gr_${_ns} OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/src/fused_gr.cu)
+  target_compile_definitions(strata_gr_${_ns} PRIVATE STRATA_GR_NS=gr_${_ns} STRATA_GR_N=${_n} STRATA_GR_LR=${_lr})
+  target_include_directories(strata_gr_${_ns} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${STRATA_ROOT}/quant_kernels/src
+                             ${STRATA_ROOT}/include)
+  target_link_libraries(strata_gr_${_ns} PRIVATE strata_runtime strata_formats)
+  set_target_properties(strata_gr_${_ns} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  list(APPEND _gr_objs $<TARGET_OBJECTS:strata_gr_${_ns}>)
+endforeach()
+add_library(strata_model_ops STATIC ${_cu} ${_cpp} ${_gr_objs})
+target_include_directories(strata_model_ops PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${STRATA_ROOT}/quant_kernels/src)
+target_link_libraries(strata_model_ops PUBLIC strata_runtime strata_formats)
+file(GLOB _fast CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/native_*.cu)
+set_source_files_properties(${_fast} PROPERTIES COMPILE_OPTIONS --use_fast_math)

@@ -16,6 +16,8 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.kv_cache_pages import need_pages
+from vllm.v1.core.sched.mamba_prefill import mamba_align_warmup_pages
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
@@ -86,12 +88,18 @@ def _reserved_block_count(
         return cdiv(max_encoder_len, block_size)
     num_speculative_blocks = 0
     if isinstance(config.params, MambaManager.Params):
-        # MambaManager appends speculative running-state blocks either way;
-        # with prefix caching it sizes from the uncapped, lookahead-free token
-        # range.
+        # MambaManager appends speculative running-state blocks in every cache
+        # mode; align mode sizes from the uncapped, lookahead-free token range.
         num_speculative_blocks = config.params.num_speculative_blocks
-        if config.params.enable_prefix_caching:
-            return cdiv(num_tokens, block_size) + num_speculative_blocks
+        if config.params.enable_prefix_caching:  # was mamba_cache_mode == "align"
+            # tetnic: align mode sizes from the physical cap (1 live + CoW +
+            # checkpoint + spec), not cover(T). Our 3feb83c113 warmup.py used
+            # mamba_align_warmup_pages; upstream #61452 simplified to cdiv.
+            return mamba_align_warmup_pages(
+                num_tokens,
+                block_size,
+                num_speculative_blocks,
+            )
     if group.dcp_sharded:
         block_size *= dcp_world_size
     num_tokens = min(num_tokens + num_lookahead_tokens, max_model_len)
@@ -393,6 +401,12 @@ def run_mixed_prefill_decode_warmup(
         return False
     blocks.ensure(1, required_block_counts)
 
+    # Pool-aware ids (shared pools share one counter, each pool wraps in its own
+    # capacity). The per-group allocator (B27i) reused ids across groups that
+    # overlay one pool: warmup K/V of one group overwrote another's (QSA ring
+    # positions -> out-of-range rope gather on sm_120, 12-12).
+    alloc_tuple = blocks.alloc
+
     sampling_params = SamplingParams(
         max_tokens=2,
         temperature=0.0,
@@ -421,7 +435,7 @@ def run_mixed_prefill_decode_warmup(
     }
     decode_prefill_output.total_num_scheduled_tokens = decode_prompt_len
 
-    decode_new_blocks = blocks.alloc(decode_block_deltas)
+    decode_new_blocks = alloc_tuple(decode_block_deltas)
     cached_decode_req = CachedRequestData.make_empty()
     cached_decode_req.req_ids = [decode_req_id]
     cached_decode_req.num_computed_tokens = [decode_prompt_len]
@@ -769,6 +783,13 @@ def _warmup_kernels(
             else SamplingParams.for_sampler_warmup()
         )
         pooling_params = None
+
+    # Assign distinct block IDs per request per group. 0 null block, start from 1.
+    # Pool-aware ids (shared pools share one counter, each pool wraps in its own
+    # capacity). The per-group allocator (B27i) reused ids across groups that
+    # overlay one pool: warmup K/V of one group overwrote another's (QSA ring
+    # positions -> out-of-range rope gather on sm_120, 12-12).
+    alloc_tuple = blocks.alloc
 
     # The KV-block zeroing kernel is driven by the scheduler's
     # new_block_ids_to_zero, so none of the steps below reach it.

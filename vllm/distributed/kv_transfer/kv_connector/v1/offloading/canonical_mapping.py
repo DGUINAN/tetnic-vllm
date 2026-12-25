@@ -427,15 +427,19 @@ def derive_canonical_mappings(
         )
 
     my_rank = parallel_config.rank
-    num_blocks = kv_cache_config.num_blocks
 
     mappings: dict[str, CanonicalPageMapping] = {}
     for kv_cache_group in kv_cache_config.kv_cache_groups:
         for layer_name, spec in kv_cache_group.kv_cache_specs.items():
             per_rank: list[CanonicalPageMapping] = []
             for rank in range(group_size):
+                # tetnic: per-pool block count (multi-backing pools); equals
+                # kv_cache_config.num_blocks with one pool.
                 mapping = _layer_mapping(
-                    spec, kv_caches.get(layer_name), num_blocks, ctx(rank)
+                    spec,
+                    kv_caches.get(layer_name),
+                    kv_cache_config.num_blocks_for_layer(layer_name),
+                    ctx(rank),
                 )
                 if mapping is None:
                     break

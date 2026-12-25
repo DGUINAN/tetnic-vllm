@@ -3,7 +3,7 @@
 
 from vllm.config.vllm import VllmConfig
 from vllm.model_executor.layers.attention import Attention
-from vllm.v1.core.single_type_kv_cache_manager import RSWAManager
+from vllm.tetnic.managers import RSWAManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayerConfig,

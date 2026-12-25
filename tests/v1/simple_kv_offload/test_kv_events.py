@@ -44,6 +44,7 @@ from vllm.distributed.kv_events import (
 from vllm.lora.request import LoRARequest
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_core_pool import CoreBlockPool, kv_core_enabled
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import (
     get_block_hash,
@@ -64,6 +65,11 @@ from vllm.v1.simple_kv_offload.manager import (
     StoreRequestState,
 )
 
+
+
+def gpu_pool_cls() -> type[BlockPool]:
+    """The GPU pool class the coordinator would build (VLLM_KV_CORE)."""
+    return CoreBlockPool if kv_core_enabled() else BlockPool
 
 def _make_mixed_kv_cache_config(
     num_blocks: int,
@@ -189,7 +195,7 @@ def make_events_scheduler(
         disk_capacity_bytes=disk_capacity_bytes,
     )
 
-    gpu_block_pool = BlockPool(
+    gpu_block_pool = gpu_pool_cls()(
         num_gpu_blocks=num_gpu_blocks,
         enable_caching=True,
         hash_block_size=virtual_block_size,
@@ -475,7 +481,7 @@ def test_secondary_hash_block_stored_metadata() -> None:
     assert set(block_meta[0]) == {primary_hash, secondary_hash}
 
     cpu_block = sched.cpu_block_pool.get_new_blocks(1)[0]
-    sched._process_store_completion(
+    sched._register_stored_copies(
         gpu_block_ids,
         [cpu_block.block_id],
         block_meta,
@@ -653,7 +659,7 @@ def test_mamba_block_size_not_scaled() -> None:
     mamba_hash = make_block_hash_with_group_id(raw_hash, group_id=1)
     gpu_blk.block_hash = mamba_hash
 
-    sched._process_store_completion(
+    sched._register_stored_copies(
         gpu_block_ids=[gpu_blk.block_id],
         cpu_block_ids=[cpu_blk.block_id],
     )
@@ -695,8 +701,10 @@ def test_multi_group_fa_block_stored_group_idx() -> None:
     for gidx in (0, 1):
         cpu_blk = cpu_pool.get_new_blocks(1)[0]
         gpu_blk = gpu_pool.get_new_blocks(1)[0]
+        # tetnic 11-08 merge: vLLM #65831 made block_hash a plain attribute (was _block_hash
+        # behind a setter). Intent unchanged: one stored block per KV group emits its event.
         gpu_blk.block_hash = make_block_hash_with_group_id(raw_hash, group_id=gidx)
-        sched._process_store_completion(
+        sched._register_stored_copies(
             gpu_block_ids=[gpu_blk.block_id],
             cpu_block_ids=[cpu_blk.block_id],
         )

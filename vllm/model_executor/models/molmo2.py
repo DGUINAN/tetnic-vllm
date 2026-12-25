@@ -163,7 +163,7 @@ class Molmo2MultiModalInputs(TypedDict, total=False):
     videos: Molmo2VideoInputs | None
 
 
-@dataclass(slots=True)
+@dataclass
 class VitConfig:
     """Config for a vision transformer."""
 
@@ -188,7 +188,7 @@ class VitConfig:
         return h // self.image_patch_size, w // self.image_patch_size
 
 
-@dataclass(slots=True)
+@dataclass
 class AdapterConfig:
     """Config for a vit-llm adapter."""
 
@@ -203,7 +203,7 @@ class AdapterConfig:
     text_hidden_size: int = 3584
 
 
-@dataclass(slots=True)
+@dataclass
 class TextConfig:
     """Configuration for a text model transformer."""
 

@@ -34,7 +34,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector i
 )
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_core_pool import CoreBlockPool, kv_core_enabled
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
     get_request_block_hasher,
@@ -95,6 +96,11 @@ init_none_hash(sha256)
 # Helpers
 # ---------------------------------------------------------------------------
 
+
+
+def gpu_pool_cls() -> type[BlockPool]:
+    """The GPU pool class the coordinator would build (VLLM_KV_CORE)."""
+    return CoreBlockPool if kv_core_enabled() else BlockPool
 
 def _make_kv_cache_config(
     num_blocks: int,
@@ -213,7 +219,7 @@ def _make_vllm_config(block_size: int = BLOCK_SIZE) -> VllmConfig:
     )
 
 
-@dataclass(slots=True)
+@dataclass
 class SchedulerFixture:
     """Bundle returned by make_scheduler for convenient access."""
 
@@ -361,7 +367,10 @@ def test_lookahead_mamba_partial_tail_survives_finish(
     final = engine.schedule().kv_connector_metadata
     assert isinstance(final, SimpleCPUOffloadMetadata)
     assert final.store_event >= 0
-    simulate_store_completion(sched, final.store_event)
+    # tetnic T15: the finished request's free is held until its store lands;
+    # the release comes back as finished_sending, which only the scheduler
+    # consumes, so deliver the completion through it (as the engine does).
+    simulate_store_completion_via_scheduler(engine, sched, final.store_event)
     assert all(b.ref_cnt == 0 for b in engine.kv_cache_manager.block_pool.blocks)
     query = Request(
         "partial-reload",
@@ -422,7 +431,7 @@ def test_mtp_swa_hit_loads_every_allocated_block(
     )
     meta = engine.schedule().kv_connector_metadata
     assert isinstance(meta, SimpleCPUOffloadMetadata)
-    simulate_store_completion(sched, meta.store_event)
+    simulate_store_completion_via_scheduler(engine, sched, meta.store_event)
     assert engine.kv_cache_manager.reset_prefix_cache()
 
     engine.add_request(reload)
@@ -541,7 +550,7 @@ def make_scheduler(
     )
 
     # Build a real GPU block pool and bind it
-    gpu_block_pool = BlockPool(
+    gpu_block_pool = gpu_pool_cls()(
         num_gpu_blocks=num_gpu_blocks,
         enable_caching=True,
         hash_block_size=BLOCK_SIZE,
@@ -656,10 +665,26 @@ def simulate_store_completion(
     output = KVConnectorOutput(
         finished_recving=set(),
         kv_connector_worker_meta=SimpleCPUOffloadWorkerMetadata(
-            completed_store_events={event_idx: scheduler._expected_worker_count},
+            completed_store_events={event_idx: scheduler._world_size},
         ),
     )
     scheduler.update_connector_output(output)
+
+
+def simulate_store_completion_via_scheduler(
+    engine,
+    scheduler: SimpleCPUOffloadScheduler,
+    event_idx: int,
+) -> None:
+    """Report a store completion through the engine scheduler, so connector
+    releases (finished_sending) free the held request blocks."""
+    output = KVConnectorOutput(
+        finished_recving=set(),
+        kv_connector_worker_meta=SimpleCPUOffloadWorkerMetadata(
+            completed_store_events={event_idx: scheduler._world_size},
+        ),
+    )
+    engine._update_from_kv_xfer_finished(output)
 
 
 def simulate_load_completion(
@@ -1001,7 +1026,8 @@ def test_finished_eager_store_is_reported_pending_before_metadata_build() -> Non
     assert connector.has_pending_push_work()
     meta = sched.build_connector_meta(make_scheduler_output({}))
     assert meta.store_event >= 0
-    assert not sched._pending_finished_stores
+    # The finish-time store went out in this event.
+    assert meta.store_gpu_blocks
     assert connector.has_pending_push_work()
     simulate_store_completion(sched, meta.store_event)
     assert not sched.has_pending_stores()
@@ -1061,6 +1087,92 @@ def test_reset_releases_unsubmitted_finished_stores() -> None:
     sched.request_finished_all_groups(request, kv_blocks.get_block_ids())
 
     assert sched.reset()
+
+
+def test_finished_request_free_waits_for_its_stores() -> None:
+    """A finished request with stores in flight is freed once, after them (T15).
+
+    Releasing a store pin re-queues its block at the MRU end. The head was
+    stored while the request ran and the tail at finish, so freeing around
+    the pins queued the head ahead of the tail and the first eviction took
+    it, zeroing the GPU hit. The scheduler must hold the whole request and
+    free it once the last store lands.
+    """
+    fix = make_scheduler(num_cpu_blocks=8, num_gpu_blocks=16, lazy=False)
+    sched = fix.scheduler
+    request = make_request(num_blocks=4)
+    kv_blocks = _alloc_and_register(fix, request, num_blocks=4, confirmed=False)
+    sched.update_state_after_alloc(request, kv_blocks, num_external_tokens=0)
+    block_ids = kv_blocks.get_block_ids()
+
+    # The head is stored while the request runs.
+    request.num_computed_tokens = 2 * BLOCK_SIZE
+    meta = sched.build_connector_meta(
+        make_scheduler_output(
+            {request.request_id: 2 * BLOCK_SIZE},
+            new_reqs={request.request_id: block_ids},
+        )
+    )
+    assert len(meta.store_gpu_blocks) == 2
+    simulate_store_completion(sched, meta.store_event)
+
+    # The tail is stored at finish, so the scheduler must delay the free.
+    request.num_computed_tokens = 4 * BLOCK_SIZE
+    delay, _ = sched.request_finished_all_groups(request, block_ids)
+    assert delay is True
+    assert sched.has_pending_stores()
+    meta = sched.build_connector_meta(make_scheduler_output({}))
+    assert sorted(meta.store_gpu_blocks) == sorted(block_ids[0][2:])
+
+    output = KVConnectorOutput(
+        kv_connector_worker_meta=SimpleCPUOffloadWorkerMetadata(
+            completed_store_events={meta.store_event: sched._world_size},
+        ),
+    )
+    sched.update_connector_output(output)
+    assert output.finished_sending == {request.request_id}
+    # Store pins are gone: the scheduler's free is the last one.
+    assert all(fix.gpu_block_pool.blocks[b].ref_cnt == 1 for b in block_ids[0])
+    assert not sched.has_pending_stores()
+
+
+def test_finished_request_without_stores_in_flight_is_not_held() -> None:
+    fix = make_scheduler(num_cpu_blocks=8, num_gpu_blocks=16, lazy=False)
+    sched = fix.scheduler
+    request = make_request(num_blocks=2)
+    kv_blocks = _alloc_and_register(fix, request, num_blocks=2)
+    sched.update_state_after_alloc(request, kv_blocks, num_external_tokens=0)
+    block_ids = kv_blocks.get_block_ids()
+    meta = sched.build_connector_meta(
+        make_scheduler_output(
+            {request.request_id: 2 * BLOCK_SIZE},
+            new_reqs={request.request_id: block_ids},
+        )
+    )
+    simulate_store_completion(sched, meta.store_event)
+
+    delay, _ = sched.request_finished_all_groups(request, block_ids)
+    assert delay is False
+
+
+def test_reset_hands_back_held_finished_request() -> None:
+    """A request held for an unsubmitted finished store is handed back after
+    reset releases that store, so its blocks are not leaked."""
+    fix = make_scheduler(num_cpu_blocks=8, num_gpu_blocks=16, lazy=False)
+    sched = fix.scheduler
+    request = make_request(num_blocks=2)
+    kv_blocks = _alloc_and_register(fix, request, num_blocks=2)
+    sched.update_state_after_alloc(request, kv_blocks, num_external_tokens=0)
+
+    delay, _ = sched.request_finished_all_groups(request, kv_blocks.get_block_ids())
+    assert delay is True
+    assert sched.reset()
+    assert sched.has_pending_stores()
+
+    output = KVConnectorOutput()
+    sched.update_connector_output(output)
+    assert output.finished_sending == {request.request_id}
+    assert not sched.has_pending_stores()
 
 
 # ---------------------------------------------------------------------------
@@ -1279,7 +1391,7 @@ def test_eager_in_flight_store_dedup_across_steps() -> None:
     assert meta1.store_event >= 0
     assert len(meta1.store_cpu_blocks) == num_blocks
     # In-flight set tracks the scheduled GPU blocks until completion.
-    assert sched._in_flight_store_gpu_blocks == set(meta1.store_gpu_blocks)
+    assert set(sched.transfers.in_flight_ids()) == set(meta1.store_gpu_blocks)
     cpu_free_after_first = get_cpu_free_blocks(sched)
 
     # Second request shares the prefix and reuses the same GPU block IDs
@@ -1312,7 +1424,7 @@ def test_eager_in_flight_store_dedup_across_steps() -> None:
 
     # After completion, the in-flight set is cleared.
     simulate_store_completion(sched, meta1.store_event)
-    assert sched._in_flight_store_gpu_blocks == set()
+    assert sched.transfers.in_flight_ids() == []
 
 
 # ---------------------------------------------------------------------------
@@ -1859,19 +1971,19 @@ def test_preemption_no_cpu_block_leak() -> None:
 
     # Request finishes BEFORE load completes -> deferred
     sched.request_finished(req2, block_ids=[])
-    assert req2.request_id in sched._reqs_to_load
-    assert sched._reqs_to_load[req2.request_id].finished is True
+    assert sched.transfers.has_load(req2.request_id)
 
     # Now simulate load completion -> cleanup fires
     simulate_load_completion(sched, {req2.request_id})
-    assert req2.request_id not in sched._reqs_to_load
+    assert not sched.transfers.has_load(req2.request_id)
 
 
 # ---------------------------------------------------------------------------
 # Test 6: Eager store preemption cleanup
 # ---------------------------------------------------------------------------
 def test_eager_store_preemption_cleanup() -> None:
-    """In eager mode, finishing a request during in-flight store defers cleanup."""
+    """In eager mode, finishing a request during an in-flight store forgets
+    its store cursors at once; the store itself completes and is cached."""
     fix = make_scheduler(num_cpu_blocks=8, num_gpu_blocks=16, lazy=False)
     sched = fix.scheduler
 
@@ -1889,19 +2001,20 @@ def test_eager_store_preemption_cleanup() -> None:
     store_event = meta.store_event
     assert store_event >= 0
 
-    # The request gets store_events populated
     assert req.request_id in sched._reqs_to_store
-    store_state = sched._reqs_to_store[req.request_id]
-    assert store_event in store_state.store_events
+    in_flight = set(meta.store_gpu_blocks)
+    assert set(sched.transfers.in_flight_ids()) == in_flight
 
-    # Finish request while store still in-flight -> deferred
+    # Finish request while store still in-flight: cursors go, the pins stay.
     sched.request_finished(req, block_ids=[])
-    assert req.request_id in sched._reqs_to_store
-    assert sched._reqs_to_store[req.request_id].finished is True
-
-    # Simulate store completion -> deferred cleanup fires
-    simulate_store_completion(sched, store_event)
     assert req.request_id not in sched._reqs_to_store
+    assert set(sched.transfers.in_flight_ids()) == in_flight
+    assert sched.has_pending_stores()
+
+    # Store completion releases the pins and caches the copies.
+    simulate_store_completion(sched, store_event)
+    assert sched.transfers.in_flight_ids() == []
+    assert not sched.has_pending_stores()
 
 
 # ---------------------------------------------------------------------------
@@ -1953,11 +2066,11 @@ def test_inflight_finish_deferred_cleanup() -> None:
 
     # Finish before load completes
     sched.request_finished(req2, block_ids=[])
-    assert req2.request_id in sched._reqs_to_load
+    assert sched.transfers.has_load(req2.request_id)
 
     # Simulate load completion -> request removed
     simulate_load_completion(sched, {req2.request_id})
-    assert req2.request_id not in sched._reqs_to_load
+    assert not sched.transfers.has_load(req2.request_id)
 
 
 # ---------------------------------------------------------------------------
@@ -2484,7 +2597,7 @@ def test_reset_pending_eager_stores() -> None:
 
     meta = sched.build_connector_meta(sched_out)
     assert meta.store_event >= 0
-    assert len(sched._store_event_to_blocks) > 0
+    assert sched.has_pending_stores()
 
     # GPU blocks should have elevated ref_cnt from touch()
     for bid in meta.store_gpu_blocks:
@@ -2495,16 +2608,16 @@ def test_reset_pending_eager_stores() -> None:
 
     # Reset should keep DMA refs pinned until the worker reports completion.
     assert sched.reset() is False
-    assert len(sched._store_event_to_blocks) == 0
-    assert len(sched._abandoned_store_event_to_blocks) == 1
+    # Abandoned, not in flight for dedup, still pending until the worker reports.
+    assert sched.transfers.num_in_flight == 0
+    assert sched.has_pending_stores()
     assert len(sched._reqs_to_store) == 0
-    assert len(sched._store_event_to_reqs) == 0
 
     num_used = gpu_pool.num_gpu_blocks - gpu_pool.get_num_free_blocks()
     assert num_used > 1
 
     simulate_store_completion(sched, meta.store_event)
-    assert len(sched._abandoned_store_event_to_blocks) == 0
+    assert not sched.has_pending_stores()
 
     # All GPU blocks should now be free (ref_cnt == 0) except null block
     num_used = gpu_pool.num_gpu_blocks - gpu_pool.get_num_free_blocks()
@@ -2538,17 +2651,17 @@ def test_reset_pending_lazy_stores() -> None:
     sched_out = make_scheduler_output({})
     meta = sched.build_connector_meta(sched_out)
     assert meta.store_event >= 0
-    assert len(sched._store_event_to_blocks) > 0
+    assert sched.has_pending_stores()
 
     gpu_pool.free_blocks(fillers)
 
     # Reset should keep DMA refs pinned until the worker reports completion.
     assert sched.reset() is False
-    assert len(sched._store_event_to_blocks) == 0
-    assert len(sched._abandoned_store_event_to_blocks) == 1
+    assert sched.transfers.num_in_flight == 0
+    assert sched.has_pending_stores()
 
     simulate_store_completion(sched, meta.store_event)
-    assert len(sched._abandoned_store_event_to_blocks) == 0
+    assert not sched.has_pending_stores()
     assert sched.reset() is True
 
     # No CPU cache hits after reset
@@ -2635,7 +2748,7 @@ def test_reset_pending_loads() -> None:
     )
     meta2 = sched.build_connector_meta(sched_out2)
     assert meta2.load_event >= 0
-    assert req2.request_id in sched._reqs_to_load
+    assert sched.transfers.has_load(req2.request_id)
 
     # Free request block refs (simulates preemption)
     gpu_pool.free_blocks(gpu_pool.blocks[bid] for bid in block_ids[0])
@@ -2643,16 +2756,16 @@ def test_reset_pending_loads() -> None:
 
     # Reset should keep load touch refs until the worker reports completion.
     assert sched.reset() is False
-    assert len(sched._reqs_to_load) == 0
-    assert len(sched._abandoned_reqs_to_load) == 1
-    assert len(sched._load_event_to_reqs) == 1
+    # A dispatched load keeps its pins until the worker reports it.
+    assert sched.transfers.has_load(req2.request_id)
+    assert len(sched.transfers.load_events()) == 1
 
     num_used = gpu_pool.num_gpu_blocks - gpu_pool.get_num_free_blocks()
     assert num_used > 1
 
     simulate_load_completion(sched, {req2.request_id})
-    assert len(sched._abandoned_reqs_to_load) == 0
-    assert len(sched._load_event_to_reqs) == 0
+    assert not sched.transfers.has_load(req2.request_id)
+    assert len(sched.transfers.load_events()) == 0
     assert sched.reset() is True
 
     # All GPU blocks free
@@ -2696,7 +2809,7 @@ def _make_cp_scheduler(
         lazy_offload=lazy,
     )
 
-    gpu_block_pool = BlockPool(
+    gpu_block_pool = gpu_pool_cls()(
         num_gpu_blocks=num_gpu_blocks,
         enable_caching=True,
         hash_block_size=virtual_block_size,
@@ -3081,7 +3194,7 @@ def _make_two_group_scheduler(
         hash_block_size=hash_block_size,
         lazy_offload=lazy,
     )
-    gpu_block_pool = BlockPool(
+    gpu_block_pool = gpu_pool_cls()(
         num_gpu_blocks=num_gpu_blocks,
         enable_caching=True,
         hash_block_size=hash_block_size,
@@ -3209,7 +3322,7 @@ def _run_engine_request(
         meta = output.kv_connector_metadata
         assert isinstance(meta, SimpleCPUOffloadMetadata)
         if meta.store_event >= 0:
-            simulate_store_completion(sched, meta.store_event)
+            simulate_store_completion_via_scheduler(engine, sched, meta.store_event)
         loaded = {request.request_id} if meta.load_event >= 0 else set()
     assert hit_tokens is not None
     return hit_tokens
@@ -3976,7 +4089,7 @@ def _make_qsa_scheduler(
         hash_block_size=BLOCK_SIZE,
         lazy_offload=lazy,
     )
-    gpu_pool = BlockPool(
+    gpu_pool = gpu_pool_cls()(
         num_gpu_blocks=16, enable_caching=True, hash_block_size=BLOCK_SIZE
     )
     sched.bind_gpu_block_pool(gpu_pool)
@@ -3985,7 +4098,8 @@ def _make_qsa_scheduler(
 
 def test_qsa_ring_group_is_never_stored_or_loaded() -> None:
     sched, gpu_pool = _make_qsa_scheduler()
-    assert sched.prefix_cacheable_group_ids == (0,)
+    # frozenset: O(1) membership on the store/load path.
+    assert sched.prefix_cacheable_group_ids == frozenset({0})
 
     num_blocks = 2
     req = make_request(num_blocks=num_blocks)
@@ -4120,3 +4234,275 @@ def test_cpu_shared_prefix_hit_pins_junction() -> None:
 
     run_and_evict(fork_1)
     assert sched.get_num_new_matched_tokens(fork("fork-2", 2000), 0) == (48, True)
+
+
+# --- tetnic-only tests carried over from our side of the 12-04 vLLM merge ---
+
+
+def test_page_class_pools_offload_mirrors_only_transfer_pool(monkeypatch) -> None:
+    """Page-class pools (FA+GDN shared, draft own slab): the host tier mirrors
+    only the shared pool, never lets the draft group veto a hit, and leaves a
+    draft-window tail for re-prefill (2026-09-24 phase 3). That is the
+    VLLM_KV_HOST_DRAFT=0 layout; pin it so a caller's env cannot change it."""
+    monkeypatch.setenv("VLLM_KV_HOST_DRAFT", "0")
+    from dataclasses import replace as dc_replace
+
+    from tests.v1.core.test_kv_cache_utils import (
+        new_kv_cache_spec,
+        new_mamba_spec,
+        new_sliding_window_spec,
+    )
+    from vllm.config import ModelConfig, VllmConfig
+    from vllm.v1.core import kv_cache_planning
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=256))
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    vllm_config.cache_config.mamba_cache_mode = "align"
+    vllm_config.scheduler_config.max_num_seqs = 4
+    fa = new_kv_cache_spec(block_size=16, num_kv_heads=2, head_size=64)
+    gdn = new_mamba_spec(
+        block_size=16,
+        page_size_padded=fa.page_size_bytes,
+    )
+    # 12-09 merge: mamba_cache_mode / num_speculative_blocks are MambaManager
+    # params upstream, not spec fields ('align' = prefix caching on).
+    gdn_config = MambaManager.config(enable_prefix_caching=True, num_speculative_blocks=7)
+    draft = dc_replace(
+        new_sliding_window_spec(
+            block_size=16, num_kv_heads=4, head_size=64, sliding_window=32
+        ),
+        non_causal_multi_token_decode=True,
+    )
+    # 12-08 merge: KVCacheGroupSpec was removed upstream; ported mechanically to
+    # make_kv_cache_group (core-KV review lane: verify this layout still holds).
+    groups = [
+        make_kv_cache_group(
+            ["gdn.a", "gdn.b"], gdn, manager_cls=MambaManager, manager_config=gdn_config
+        ),
+        make_kv_cache_group(["fa.a", "fa.b"], fa),
+        make_kv_cache_group(
+            ["draft"],
+            draft,
+            manager_cls=SlidingWindowManager,
+            manager_config=SlidingWindowManager.config(sliding_window=32),
+        ),
+    ]
+    block = 2 * fa.page_size_bytes
+    cfg = kv_cache_planning.get_kv_cache_config_from_memory(
+        vllm_config, groups, 200 * block
+    )
+    shared_n = cfg.num_blocks_of(
+        next(t for t in cfg.kv_cache_tensors if "fa.a" in t.layers)
+    )
+    sched = SimpleCPUOffloadScheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=cfg,
+        cpu_capacity_bytes=block * 10,
+        scheduler_block_size=16,
+        hash_block_size=16,
+    )
+    # CPU blocks scale from the shared pool's bytes, not tensors[0] of a slab.
+    assert sched.num_cpu_blocks == 10
+    assert shared_n > 10
+    # The draft group (id 2) is neither stored/loaded nor a lookup vote.
+    assert sched.prefix_cacheable_group_ids == frozenset({0, 1})
+    looked_up = {
+        gid for g in sched.cpu_coordinator.attention_groups for gid in g.group_ids
+    }
+    assert looked_up == {0, 1}
+    # Window 32 at page 16: cover(31) + 1 = 3 pages re-prefilled after a hit.
+    assert sched._rebuild_tail_tokens == 3 * 16
+
+
+def _host_has(sched: SimpleCPUOffloadScheduler, request: Request, n: int) -> bool:
+    return all(
+        sched.cpu_block_pool.cached_block_hash_to_block.get_one_block(
+            make_block_hash_with_group_id(block_hash, 0)
+        )
+        is not None
+        for block_hash in request.block_hashes[:n]
+    )
+
+
+@pytest.mark.parametrize("mode", ["async", "sync"])
+def test_preempt_snapshot_stores_unstored_pages(monkeypatch, mode: str) -> None:
+    """A preempted request's confirmed pages that eager mode had not stored yet
+    (stores lag a step) reach host, so its resume is a host hit.
+
+    async holds the GPU blocks until the store completes and reports pending
+    frees meanwhile; sync frees them at once and registers the keys taken at
+    staging even though the blocks were re-keyed by another request.
+    """
+    monkeypatch.setenv("VLLM_KV_HOST_PREEMPT_SNAPSHOT", mode)
+    fix = make_scheduler(num_cpu_blocks=8, num_gpu_blocks=16, lazy=False)
+    sched = fix.scheduler
+    connector = SimpleCPUOffloadConnector.__new__(SimpleCPUOffloadConnector)
+    connector.scheduler_manager = sched
+    request = make_request(num_blocks=2)
+    kv_blocks = _alloc_and_register(fix, request, num_blocks=2)
+    blocks = kv_blocks.blocks[0]
+    sched.update_state_after_alloc(request, kv_blocks, num_external_tokens=0)
+
+    connector.request_preempted(request, kv_blocks.get_block_ids(), [])
+    # The scheduler frees a preempted request's blocks at once.
+    fix.gpu_block_pool.free_blocks(reversed(blocks))
+    assert connector.has_pending_block_frees() == (mode == "async")
+    assert [b.ref_cnt for b in blocks] == ([1, 1] if mode == "async" else [0, 0])
+
+    meta = sched.build_connector_meta(make_scheduler_output({}))
+    ids = [b.block_id for b in blocks]
+    if mode == "async":
+        assert meta.store_gpu_blocks == ids and meta.snapshot_event == -1
+        event = meta.store_event
+    else:
+        assert meta.snapshot_gpu_blocks == ids and meta.store_event == -1
+        event = meta.snapshot_event
+        # Another request takes and re-keys the blocks before the copy is
+        # reported; the snapshot was copied before they were written.
+        other = make_request(num_blocks=2)
+        taken = _allocate_gpu_blocks(
+            fix.gpu_block_pool, other, fix.gpu_block_pool.get_num_free_blocks()
+        )
+        assert {b.block_id for b in taken} >= set(ids)
+
+    simulate_store_completion(sched, event)
+    assert not connector.has_pending_block_frees()
+    assert _host_has(sched, request, 2)
+    if mode == "async":
+        assert [b.ref_cnt for b in blocks] == [0, 0]
+
+    resumed = Request(
+        request_id="req-preempt-resume",
+        prompt_token_ids=request.prompt_token_ids,
+        sampling_params=request.sampling_params,
+        pooling_params=None,
+        mm_features=None,
+        block_hasher=request._block_hasher,
+    )
+    hit_tokens, _ = sched.get_num_new_matched_tokens(resumed, num_computed_tokens=0)
+    assert hit_tokens == 2 * BLOCK_SIZE
+
+
+def test_preempt_snapshot_off_keeps_upstream_drop(monkeypatch) -> None:
+    """off: nothing is staged at preemption (the knob's rollback path)."""
+    monkeypatch.setenv("VLLM_KV_HOST_PREEMPT_SNAPSHOT", "off")
+    fix = make_scheduler(num_cpu_blocks=8, num_gpu_blocks=16, lazy=False)
+    sched = fix.scheduler
+    request = make_request(num_blocks=2)
+    kv_blocks = _alloc_and_register(fix, request, num_blocks=2)
+    sched.update_state_after_alloc(request, kv_blocks, num_external_tokens=0)
+
+    sched.request_preempted(request, kv_blocks.get_block_ids(), [])
+    assert not sched.has_preempt_snapshot_pins()
+    meta = sched.build_connector_meta(make_scheduler_output({}))
+    assert meta.store_event == -1 and meta.snapshot_event == -1
+
+
+def test_preempt_snapshot_stores_mamba_resume_state(monkeypatch) -> None:
+    """The Mamba state a preempted request resumes from is staged with its
+    pages (it is not positionally scanned, and its pending handoff is dropped
+    at preemption)."""
+    monkeypatch.setenv("VLLM_KV_HOST_PREEMPT_SNAPSHOT", "async")
+    block_size = 4 * BLOCK_SIZE
+    fix = _make_hybrid_attention_mamba_scheduler(
+        num_cpu_blocks=16, num_gpu_blocks=24, block_size=block_size
+    )
+    sched = fix.scheduler
+    gpu_pool = fix.gpu_block_pool
+    req = _make_cp_request(num_blocks=2, virtual_block_size=block_size)
+    attn_blocks = _allocate_cp_gpu_blocks(
+        gpu_pool, req, 2, virtual_block_size=block_size, group_id=0
+    )
+    mamba_blocks = gpu_pool.get_new_blocks(2)
+    mamba_blocks[1].set_block_hash(make_block_hash_with_group_id(req.block_hashes[1], 1))
+    kv_blocks = KVCacheBlocks(blocks=(attn_blocks, mamba_blocks))
+    sched.update_state_after_alloc(req, kv_blocks, num_external_tokens=0)
+    req.num_computed_tokens = 2 * block_size
+
+    sched.request_preempted(
+        req,
+        kv_blocks.get_block_ids(),
+        [(1, mamba_blocks[1].block_id, 2 * block_size)],
+    )
+    meta = sched.build_connector_meta(make_scheduler_output({}))
+    assert set(meta.store_gpu_blocks) == {
+        *(b.block_id for b in attn_blocks),
+        mamba_blocks[1].block_id,
+    }
+
+
+def test_preempt_resets_store_cursor_for_resume_as_new_request(monkeypatch) -> None:
+    """Under the V2 model runner a resumed request comes back as a new request
+    (no resumed flag), so its store cursors must be reset at preemption: else
+    the old block ids stay in front of the new table and every page after the
+    resume point is skipped."""
+    monkeypatch.setenv("VLLM_KV_HOST_PREEMPT_SNAPSHOT", "off")
+    fix = make_scheduler(num_cpu_blocks=16, num_gpu_blocks=16, lazy=False)
+    sched = fix.scheduler
+    request = make_request(num_blocks=4)
+    rid = request.request_id
+
+    first = _alloc_and_register(fix, request, num_blocks=2)
+    sched.update_state_after_alloc(request, first, num_external_tokens=0)
+    meta = sched.build_connector_meta(
+        make_scheduler_output({rid: 1}, new_reqs={rid: first.get_block_ids()})
+    )
+    simulate_store_completion(sched, meta.store_event)
+    assert _host_has(sched, request, 2)
+
+    sched.request_preempted(request, first.get_block_ids(), [])
+    fix.gpu_block_pool.free_blocks(reversed(first.blocks[0]))
+    request.num_computed_tokens = 0
+
+    resumed = _allocate_gpu_blocks(fix.gpu_block_pool, request, 4)
+    request.num_computed_tokens = 4 * BLOCK_SIZE
+    sched.update_state_after_alloc(
+        request, KVCacheBlocks(blocks=(resumed,)), num_external_tokens=0
+    )
+    meta = sched.build_connector_meta(
+        make_scheduler_output(
+            {rid: 1}, new_reqs={rid: ([b.block_id for b in resumed],)}
+        )
+    )
+    # Pages 0-1 are on host already; pages 2-3 must be stored now.
+    assert set(meta.store_gpu_blocks) == {resumed[2].block_id, resumed[3].block_id}
+
+
+@pytest.mark.parametrize("flush", ["1", "0"])
+def test_preempt_flush_knob(monkeypatch, flush: str) -> None:
+    """VLLM_KV_HOST_PREEMPT_FLUSH: whether a step with preemptions makes the
+    worker wait for in-flight transfers. Either way, a block whose store is
+    in flight stays held after the preempted request frees it, which is what
+    makes the wait redundant."""
+    monkeypatch.setenv("VLLM_KV_HOST_PREEMPT_FLUSH", flush)
+    monkeypatch.setenv("VLLM_KV_HOST_PREEMPT_SNAPSHOT", "off")
+    fix = make_scheduler(num_cpu_blocks=8, num_gpu_blocks=16, lazy=False)
+    sched = fix.scheduler
+    request = make_request(num_blocks=2)
+    kv_blocks = _alloc_and_register(fix, request, num_blocks=2)
+    blocks = kv_blocks.blocks[0]
+    sched.update_state_after_alloc(request, kv_blocks, num_external_tokens=0)
+
+    # Eager mode stores the computed pages; the store is now in flight.
+    meta = sched.build_connector_meta(
+        make_scheduler_output(
+            {request.request_id: 2 * BLOCK_SIZE},
+            new_reqs={request.request_id: kv_blocks.get_block_ids()},
+        )
+    )
+    ids = [b.block_id for b in blocks]
+    assert meta.store_gpu_blocks == ids
+    store_event = meta.store_event
+
+    sched.request_preempted(request, kv_blocks.get_block_ids(), [])
+    fix.gpu_block_pool.free_blocks(reversed(blocks))
+    assert [b.ref_cnt for b in blocks] == [1, 1]
+
+    output = make_scheduler_output({})
+    output.preempted_req_ids = {request.request_id}
+    meta = sched.build_connector_meta(output)
+    assert meta.need_flush == (flush == "1")
+
+    simulate_store_completion(sched, store_event)
+    assert [b.ref_cnt for b in blocks] == [0, 0]

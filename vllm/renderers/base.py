@@ -2,9 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import copy
+import hashlib
 import time
 import weakref
 from abc import ABC, abstractmethod
+from array import array
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from contextlib import ExitStack
@@ -15,6 +18,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, cast, overload
 
 from typing_extensions import TypeVar
 
+from vllm import envs
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import (
     EmbedsInput,
@@ -100,6 +104,145 @@ HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS = SERVER_OWNED_CHAT_TEMPLATE_KWARGS | {
     "return_dict",
     "return_tensors",
 }
+
+
+class _PrefixTokenizeCache:
+    """Bounded LRU cache of BPE token IDs up to ``<|im_start|>`` boundaries.
+
+    When ``<|im_start|>`` is verified at startup to be an atomic special token
+    that never merges across its left boundary, ``encode(text[:pos] +
+    text[pos:], add_special_tokens=False)`` equals ``encode(text[:pos],
+    add_special_tokens=False) + encode(text[pos:], add_special_tokens=False)``.
+    Multi-turn agent sessions therefore encode only newly appended turns instead
+    of re-tokenizing 40K-100K historical tokens on every turn.
+    """
+
+    _DELIM = "<|im_start|>"
+    _MIN_CHARS = 2048
+
+    def __init__(self, tokenizer: Any, max_entries: int = 96) -> None:
+        self._max_entries = max_entries
+        self._entries: OrderedDict[bytes, array[int]] = OrderedDict()
+        # Tokenization runs off the event loop on renderer_num_workers
+        # threads; plan membership, lookup, and _put all touch the same
+        # OrderedDict, so they share one lock.
+        self._lock = Lock()
+        self._im_start_id: int | None = None
+        if tokenizer is None:
+            return
+        try:
+            vocab = tokenizer.get_vocab()
+            tok_id = vocab.get(self._DELIM) if isinstance(vocab, Mapping) else None
+            if not isinstance(tok_id, int) or isinstance(tok_id, bool) or tok_id < 0:
+                return
+            probe_l = "hello\n"
+            probe_r = f"{self._DELIM}user\nworld"
+            full = list(tokenizer.encode(probe_l + probe_r, add_special_tokens=False))
+            left = list(tokenizer.encode(probe_l, add_special_tokens=False))
+            right = list(tokenizer.encode(probe_r, add_special_tokens=False))
+            alone = list(tokenizer.encode(self._DELIM, add_special_tokens=False))
+            if (
+                alone == [tok_id]
+                and right
+                and right[0] == tok_id
+                and full == left + right
+            ):
+                self._im_start_id = tok_id
+        except Exception:
+            self._im_start_id = None
+
+    @property
+    def enabled(self) -> bool:
+        return self._im_start_id is not None
+
+    def _put(self, digest: bytes, tokens: Sequence[int]) -> None:
+        if not tokens:
+            return
+        try:
+            packed = array("I", tokens)
+        except (OverflowError, TypeError):
+            return
+        with self._lock:
+            self._entries[digest] = packed
+            self._entries.move_to_end(digest)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+
+    def plan(
+        self, text: str, encode_kwargs: Mapping[str, Any]
+    ) -> tuple[list[int], list[tuple[int, int, bytes]], int] | None:
+        if (
+            self._im_start_id is None
+            or len(text) < self._MIN_CHARS
+            or encode_kwargs.get("add_special_tokens", True)
+        ):
+            return None
+        delim = self._DELIM
+        dlen = len(delim)
+        starts: list[int] = []
+        pos = text.find(delim, 0)
+        while pos != -1:
+            starts.append(pos)
+            pos = text.find(delim, pos + dlen)
+        if not starts or starts[-1] == 0:
+            return None
+        checkpoints: list[tuple[int, int, bytes]] = []
+        h = hashlib.blake2b(digest_size=16)
+        prev = 0
+        for s_idx, s_pos in enumerate(starts):
+            if s_pos > 0:
+                h.update(text[prev:s_pos].encode("utf-8"))
+                prev = s_pos
+                checkpoints.append((s_idx, s_pos, h.digest()))
+        # The scan is pure; only the membership test touches shared state.
+        with self._lock:
+            hit_ckpt_idx = -1
+            for idx in range(len(checkpoints) - 1, -1, -1):
+                if checkpoints[idx][2] in self._entries:
+                    hit_ckpt_idx = idx
+                    break
+        return starts, checkpoints, hit_ckpt_idx
+
+    def lookup(self, digest: bytes) -> list[int] | None:
+        """Cached ids, or None if the entry was evicted since the plan hit.
+
+        Plan membership, this fetch, and the LRU touch share one lock, so a
+        worker evicting entries cannot invalidate a hit in that window; the
+        caller falls back to a full encode on None.
+        """
+        with self._lock:
+            entry = self._entries.get(digest)
+            if entry is None:
+                return None
+            self._entries.move_to_end(digest)
+            return entry.tolist()
+
+    def record_full(
+        self,
+        starts: list[int],
+        checkpoints: list[tuple[int, int, bytes]],
+        full_ids: Sequence[int],
+        hit_ckpt_idx: int = -1,
+    ) -> None:
+        im_start_id = self._im_start_id
+        if im_start_id is None:
+            return
+        delim_locs = [i for i, tid in enumerate(full_ids) if tid == im_start_id]
+        if len(delim_locs) != len(starts):
+            return
+        n_ckpts = len(checkpoints)
+        save_indices: set[int] = {n_ckpts - 1}
+        if n_ckpts >= 2:
+            save_indices.add(0)
+            save_indices.add(n_ckpts - 2)
+        for idx in range(7, n_ckpts, 8):
+            save_indices.add(idx)
+        for ckpt_idx in sorted(save_indices):
+            if ckpt_idx <= hit_ckpt_idx:
+                continue
+            s_idx, _, digest = checkpoints[ckpt_idx]
+            if 0 < s_idx < len(delim_locs):
+                self._put(digest, full_ids[: delim_locs[s_idx]])
 
 
 class _SwappableExecutor(Executor):
@@ -191,6 +334,13 @@ class BaseRenderer(ABC, Generic[_T]):
             self._tokenize_text_prompt, executor=self._executor
         )
         self._async_tokenizer_decode = make_async(self._decode, executor=self._executor)
+        # VLLM_PREFIX_TOKENIZE_CACHE=1 (default) enables the tokenizer
+        # prefix cache; 0 keeps every prompt fully re-encoded.
+        self._prefix_tok_cache = (
+            _PrefixTokenizeCache(self.tokenizer)
+            if envs.VLLM_PREFIX_TOKENIZE_CACHE
+            else _PrefixTokenizeCache(None)
+        )
 
         self.mm_processor: BaseMultiModalProcessor | None = None
 
@@ -879,18 +1029,52 @@ class BaseRenderer(ABC, Generic[_T]):
         want_offsets = self._wants_offsets(prompt, params)
         explicit = want_offsets and params.return_token_offsets
         kwargs = params.get_encode_kwargs()
-        if explicit:
-            kwargs["return_offsets_mapping"] = True
-        encoding = tokenizer(text, **kwargs)
-        return self._build_tokens_prompt(
-            encoding["input_ids"],
-            prompt,
-            offset_mapping=(
-                get_encoding_offsets(encoding, tokenizer, text, required=explicit)
-                if want_offsets
-                else None
-            ),
+        if want_offsets:
+            # Char offsets require tokenizer.__call__ (offset_mapping), which the
+            # tokenizer.encode() prefix-cache path cannot produce, so the cache is
+            # only on the non-offset path (divergence vs upstream, port dc46b29).
+            kwargs = {**kwargs, "return_offsets_mapping": True}
+            encoding = tokenizer(prompt["prompt"], **kwargs)
+            return self._build_tokens_prompt(
+                encoding["input_ids"],
+                prompt,
+                offset_mapping=encoding["offset_mapping"],
+            )
+
+        text = prompt["prompt"]
+        cache = getattr(self, "_prefix_tok_cache", None)
+        plan = (
+            cache.plan(text, kwargs)
+            if cache is not None and params.truncate_prompt_tokens is None
+            else None
         )
+        if plan is not None and cache is not None:
+            starts, checkpoints, hit_idx = plan
+            # lookup() returns None if the entry was LRU-evicted after plan()
+            # by another worker; that falls into the same full encode + record
+            # path as a plan miss instead of raising.
+            prefix_ids = (
+                cache.lookup(checkpoints[hit_idx][2]) if hit_idx >= 0 else None
+            )
+            if prefix_ids is not None:
+                _, hit_pos, _ = checkpoints[hit_idx]
+                tail_ids = tokenizer.encode(
+                    text[hit_pos:], truncation=False, add_special_tokens=False
+                )
+                prompt_token_ids = prefix_ids + list(tail_ids)
+                cache.record_full(starts, checkpoints, prompt_token_ids, hit_idx)
+            else:
+                prompt_token_ids = list(
+                    tokenizer.encode(text, truncation=False, add_special_tokens=False)
+                )
+                cache.record_full(starts, checkpoints, prompt_token_ids)
+            max_len = kwargs.get("max_length")
+            if kwargs.get("truncation") and max_len is not None:
+                prompt_token_ids = prompt_token_ids[:max_len]
+        else:
+            prompt_token_ids = tokenizer.encode(text, **kwargs)
+
+        return self._build_tokens_prompt(prompt_token_ids, prompt)
 
     def _tokenize_text_prompt(
         self, prompt: TextPrompt, params: TokenizeParams

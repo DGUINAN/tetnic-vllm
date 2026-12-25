@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """High-Performance Triton-only Attention layer."""
 
+import os
 from dataclasses import dataclass, replace
 from typing import ClassVar
 
@@ -171,11 +172,9 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         headdim_padded = next_power_of_2(self.headdim)
         max_query_len_3d = 1
         speculative_config = vllm_config.speculative_config
-        # The INT4 launcher runs multi-query batches in 2D only.
-        if (
-            speculative_config is not None
-            and kv_cache_spec.kv_quant_mode != KVQuantMode.INT4_PER_TOKEN_HEAD
-        ):
+        # The INT4 launcher also runs multi-query (verify) batches split-K
+        # (tetnic, VLLM_INT4_SPLITK_VERIFY), so its scratch is sized the same.
+        if speculative_config is not None:
             num_speculative_tokens = speculative_config.num_speculative_tokens or 0
             query_len = 1 + num_speculative_tokens * (
                 2 if speculative_config.speculator_config.parallel_drafting else 1
@@ -520,9 +519,14 @@ class TritonAttentionImpl(AttentionImpl):
             cap = current_platform.get_device_capability()
             cap_str = cap.as_version_str() if cap is not None else "unknown"
             dev = current_platform.get_device_name()
-            if self.kv_cache_dtype.startswith("fp8") and not (
-                current_platform.has_device_capability(89)
-            ):
+            # Ada native fp8e4nv needs SM89. SM70 addition: fp8_e5m2 there is
+            # the FA-V100 software path (CUDA reshape below; FLASH_ATTN_V100
+            # subclasses this Impl). Every other GPU keeps vLLM main's check.
+            sm70_e5m2 = self.kv_cache_dtype == "fp8_e5m2" and (
+                current_platform.is_device_capability(70)
+            )
+            native_e4nv = self.kv_cache_dtype.startswith("fp8") and not sm70_e5m2
+            if native_e4nv and not current_platform.has_device_capability(89):
                 suggested = (
                     "float16" if (cap is None or cap.to_int() < 80) else "bfloat16"
                 )
@@ -596,6 +600,84 @@ class TritonAttentionImpl(AttentionImpl):
                     "tensor-descriptor path is XPU-only."
                 )
         self._set_kv_ptr_range = current_platform.is_rocm()
+        self._sm70_fp16_decode = self._sm70_fp16_decode_prepare()
+
+    def _sm70_fp16_decode_prepare(self) -> bool:
+        """tetnic: whether this layer can use the SM70 tensor-core decode
+        kernel (fp16 or INT8 per-token-head cache, supported head size / GQA
+        group, no sinks / alibi / softcap / chunking). If so, build the
+        kernel and reserve its scratch now: draft layers may first run
+        inside CUDA-graph capture, where neither can happen.
+        ``VLLM_SM70_FP16_DECODE=0`` keeps Triton."""
+        from vllm.v1.attention.ops import sm70_fp16_decode as k16
+
+        int8 = self._kv_quant_mode == KVQuantMode.INT8_PER_TOKEN_HEAD
+        if not (
+            os.getenv("VLLM_SM70_FP16_DECODE", "1") == "1"
+            and current_platform.is_cuda()
+            and current_platform.get_device_capability() == DeviceCapability(7, 0)
+            and self.attn_type == AttentionType.DECODER
+            and (int8 or self._kv_quant_mode == KVQuantMode.NONE)
+            and self.chunk_lookback in (-1, None)
+            and self.sinks is None
+            and self.alibi_slopes is None
+            and not self.logits_soft_cap
+            and k16.supported(self.num_heads, self.num_kv_heads, self.head_size, int8)
+        ):
+            return False
+        k16._load()
+        dev = torch.device("cuda", torch.cuda.current_device())
+        # Largest partition scratch any batch shape needs (rows * parts).
+        need_tokens = max(
+            k16.MAX_QUERY_LEN * b * k16.default_max_parts(dev, self.num_kv_heads, b)
+            for b in range(1, 257)
+        )
+        k16.reserve(dev, need_tokens, self.num_heads, 1, self.head_size)
+        logger.info_once(
+            "SM70 tensor-core decode kernel ready: heads %d/%d, head size %d, "
+            "window %d, %s cache",
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_size,
+            self.sliding_window[0] + 1,
+            "INT8" if int8 else "fp16",
+        )
+        return True
+
+    def _sm70_fp16_decode_ok(
+        self,
+        query: torch.Tensor,
+        key_cache: torch.Tensor,
+        attn_metadata: TritonAttentionMetadata,
+        output_scale: torch.Tensor | None,
+    ) -> bool:
+        """The SM70 kernel is exact for this call: every request <= 8 query
+        tokens, plain causal or non-causal attention with an optional sliding
+        window (the DFlash2 draft layers). Like unified_attention, only the
+        left window is used: non-causal masks |q - k| > left on both sides."""
+        causal = attn_metadata.causal
+        ok = (
+            self._sm70_fp16_decode
+            and query.dtype == torch.float16
+            and attn_metadata.max_query_len <= 8
+            and isinstance(causal, bool)
+            and attn_metadata.mm_prefix_range_tensor is None
+            and attn_metadata.rswa_prefix_lens is None
+            and output_scale is None
+        )
+        if self._sm70_fp16_decode and not ok:
+            logger.info_once(
+                "SM70 decode kernel skipped: q %s max_q %s causal %r window %s "
+                "mm_prefix %s rswa %s output_scale %s",
+                query.dtype,
+                attn_metadata.max_query_len,
+                type(causal).__name__ if not isinstance(causal, bool) else causal,
+                self.sliding_window,
+                attn_metadata.mm_prefix_range_tensor is not None,
+                attn_metadata.rswa_prefix_lens is not None,
+                output_scale is not None,
+            )
+        return ok
 
     def forward(
         self,
@@ -701,6 +783,26 @@ class TritonAttentionImpl(AttentionImpl):
             k_scale_cache = None
             v_scale_cache = None
 
+        if self._sm70_fp16_decode_ok(
+            query, key_cache, attn_metadata, output_scale
+        ):
+            from vllm.v1.attention.ops.sm70_fp16_decode import fp16_decode
+
+            logger.info_once("SM70 tensor-core decode kernel first use")
+            fp16_decode(
+                query[:num_actual_tokens],
+                key_cache,
+                value_cache,
+                attn_metadata.block_table,
+                attn_metadata.seq_lens,
+                attn_metadata.query_start_loc,
+                output[:num_actual_tokens],
+                self.scale,
+                window=self.sliding_window[0] + 1,
+                causal=attn_metadata.causal,
+            )
+            return output
+
         cu_seqlens_q = attn_metadata.query_start_loc
         seqused_k = attn_metadata.seq_lens
         max_seqlen_q = attn_metadata.max_query_len
@@ -747,6 +849,7 @@ class TritonAttentionImpl(AttentionImpl):
             rswa_prefix_lens=attn_metadata.rswa_prefix_lens,
             rswa_window=attn_metadata.rswa_window,
             kv_quant_mode=self._kv_quant_mode,
+            zones=getattr(self, "_kv_zones", None),
             k_scale_cache=k_scale_cache,
             v_scale_cache=v_scale_cache,
             chunk_lookback=self.chunk_lookback,
@@ -847,6 +950,7 @@ class TritonAttentionImpl(AttentionImpl):
                 v_scale_cache,
                 slot_mapping,
                 kv_quant_mode=self._kv_quant_mode,
+                zones=getattr(self, "_kv_zones", None),
             )
             return
         # For decoder and cross-attention, use KV cache as before.
@@ -857,6 +961,27 @@ class TritonAttentionImpl(AttentionImpl):
             value_cache = value_cache.view(self.fp8_dtype)
         if self._set_kv_ptr_range:
             set_triton_ptr_range(kv_cache, key_cache, value_cache)
+        # From: flash_attn_v100.py do_kv_cache_update
+        # Triton reshape needs Ada fp8e4nv. SM70 e5m2 uses CUDA reshape
+        # (Cycle 24). DFlash non-causal currently lands on this impl.
+        if (
+            self.kv_cache_dtype == "fp8_e5m2"
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(70)
+        ):
+            from vllm import _custom_ops as ops
+
+            ops.reshape_and_cache_flash(
+                key,
+                value,
+                key_cache,
+                value_cache,
+                slot_mapping,
+                self.kv_cache_dtype,
+                layer._k_scale,
+                layer._v_scale,
+            )
+            return
         triton_reshape_and_cache_flash(
             key,
             value,

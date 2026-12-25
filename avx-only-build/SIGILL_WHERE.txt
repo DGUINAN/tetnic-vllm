@@ -1,0 +1,10 @@
+sigill_where.so (Claude, 2026-11-13): print WHERE an illegal instruction (or SEGV/BUS/FPE) happened, no gdb needed.
+For forge (AVX-only Sandy Bridge): `import vllm._C` dies with SIGILL in _C's own init.
+
+  gcc -O1 -Wall -fPIC -shared -o sigill_where.so sigill_where.c -ldl      # rebuild on the target (forge has gcc 15)
+  SIGILL_WHERE_PIN=1 LD_PRELOAD=$PWD/sigill_where.so python -c 'import vllm._C'
+
+Output: faulting address, the .so it is in + offset, nearest exported symbol, 16 instruction bytes, and the
+objdump command for that offset. SIGILL_WHERE_PIN=1 stops torch/faulthandler/etc. from replacing the SIGILL
+handler (both signal() and sigaction()). Exit status is unchanged (132). Signals sent by kill() are reported
+as such (no fault address). Tested on ai-1: real ud2, competing signal()/sigaction() handlers, python faulthandler.

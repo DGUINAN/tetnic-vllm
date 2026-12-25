@@ -1,0 +1,538 @@
+--- /dev/null
++++ tetnic-prod-1gpu-plugin-bonsai2/test_ptq1_0_gemv.py    2026-11-30 00:25:40.000000000 +0800
+@@ -0,0 +1,39 @@
++"""PTQ1_0 GEMV (ggml_mul_mat_vec_a8 type 143) vs dequant(W) @ q8_1(x) in float64, real Bonsai tensors."""
++import os, sys, time
++import numpy as np, torch, gguf
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from test_ptq1_0 import ref_dequant
++
++torch.ops.load_library(os.path.join(os.environ.get("PLUGIN_DIR", "."), "vllm_gguf_plugin/_C_gguf.abi3.so"))
++r = gguf.GGUFReader(sys.argv[1])
++names = sys.argv[2].split(",") if len(sys.argv) > 2 else ["blk.3.attn_k.weight", "blk.3.ffn_down.weight", "blk.3.ffn_gate.weight"]
++T = {t.name: t for t in r.tensors}
++rng = np.random.default_rng(0)
++
++def q8_1_np(x):   # same as quantize_q8_1: per 32, d = amax/127, q = round(x/d)
++    x = x.reshape(x.shape[0], -1, 32)
++    amax = np.abs(x).max(-1, keepdims=True)
++    d = (amax / 127.0).astype(np.float16).astype(np.float64)
++    q = np.where(d > 0, np.round(x / np.where(d > 0, d, 1)), 0)
++    return (q * d).reshape(x.shape[0], -1)
++
++worst = 0.0
++for name in names:
++    t = T[name]
++    rows, cols = int(t.shape[-1]), int(t.shape[0])
++    raw = np.asarray(t.data, dtype=np.uint8)
++    Wd = ref_dequant(raw.reshape(-1, 28)).reshape(rows, cols).astype(np.float64)
++    W = torch.from_numpy(np.ascontiguousarray(raw).reshape(rows, -1)).cuda()
++    for nv in (1, 2, 3, 4, 8, 12):
++        x = rng.standard_normal((nv, cols)).astype(np.float32)
++        X = torch.from_numpy(x).cuda().half()
++        y = torch.ops._C_gguf.ggml_mul_mat_vec_a8(W, X, 143, rows).float().cpu().numpy()
++        ref = q8_1_np(X.float().cpu().numpy().astype(np.float64)) @ Wd.T
++        rel = float(np.max(np.abs(y - ref)) / (np.max(np.abs(ref)) + 1e-30))
++        worst = max(worst, rel)
++        torch.cuda.synchronize(); t0 = time.time()
++        for _ in range(20): torch.ops._C_gguf.ggml_mul_mat_vec_a8(W, X, 143, rows)
++        torch.cuda.synchronize(); us = (time.time() - t0) / 20 * 1e6
++        gbs = raw.nbytes / (us * 1e-6) / 1e9
++        print(f"{name:28s} {rows}x{cols} nvec={nv:2d} max_rel_err={rel:.2e}  {us:8.1f} us  {gbs:6.1f} GB/s weights")
++print("RESULT", "PASS" if worst < 2e-3 else f"FAIL worst={worst}")
+
+--- tetnic-prod-1gpu-plugin-bonsai1/vllm_gguf_plugin/csrc/gguf/gguf_kernel.cu    2026-11-29 23:38:25.000000000 +0800
++++ tetnic-prod-1gpu-plugin-bonsai2/vllm_gguf_plugin/csrc/gguf/gguf_kernel.cu    2026-11-30 00:25:40.000000000 +0800
+@@ -212,6 +212,11 @@ Tensor ggml_mul_mat_vec_a8(Tensor W,  // quant weight
+             (void*)W.data_ptr(), (void*)quant_X.data_ptr(),
+             (scalar_t*)Y.data_ptr(), col, row, vecs, stream);
+         break;
++      case GGML_TYPE_PTQ1_0_ID:  // tetnic: ternary GEMV, decoded weights reused across up to 8 vectors
++        mul_mat_vec_ptq1_0_q8_1_cuda<scalar_t>(
++            (void*)W.data_ptr(), (void*)quant_X.data_ptr(),
++            (scalar_t*)Y.data_ptr(), col, row, vecs, stream);
++        break;
+     }
+   });
+   return Y;
+
+--- tetnic-prod-1gpu-plugin-bonsai1/vllm_gguf_plugin/csrc/gguf/ptq1_0.cuh    2026-11-29 23:38:25.000000000 +0800
++++ tetnic-prod-1gpu-plugin-bonsai2/vllm_gguf_plugin/csrc/gguf/ptq1_0.cuh    2026-11-30 00:25:40.000000000 +0800
+@@ -65,3 +65,124 @@ static void dequantize_row_ptq1_0_cuda(const void * vx, dst_t * y, const int64_t
+     const int64_t grid = (nb + blocks_per_cta - 1) / blocks_per_cta;
+     dequantize_block_ptq1_0<dst_t><<<(unsigned)grid, 32 * blocks_per_cta, 0, stream>>>(vx, y, nb);
+ }
++
++// ---------------------------------------------------------------------------------------------------------------
++// Decode GEMV: y[v][row] = sum_k W[row][k] * x[v][k] for up to PTQ1_0_MMV_MAX_VECS activation vectors per pass,
++// x pre-quantised to block_q8_1 (36 B per 32, row stride = K padded to 512) by quantize_row_q8_1_cuda.
++// One warp per weight row; each lane walks 128-weight blocks. The trits of a block are decoded ONCE and reused for
++// every vector in the pass (the stock mul_mat_vec_q re-decodes per vector), so 2..8 sequences cost little extra
++// weight traffic or ALU. Integer dot per 32-element q8_1 sub-block, then fp32 d_w * d8 * sumi as in vecdotq.
++// ---------------------------------------------------------------------------------------------------------------
++#ifndef PTQ1_0_MMV_MAX_VECS
++#define PTQ1_0_MMV_MAX_VECS 8
++#endif
++#define PTQ1_0_MMV_WARPS 4   // rows per CTA
++
++// Four bytes -> four raw digits (0..2) per step, two 16-bit lanes per word (lo: bytes 0,1; hi: bytes 2,3).
++static __device__ __forceinline__ int ptq1_0_digits4(uint32_t & vlo, uint32_t & vhi) {
++    const uint32_t wlo = vlo * 3u;
++    const uint32_t whi = vhi * 3u;
++    vlo = wlo & 0x00FF00FFu;
++    vhi = whi & 0x00FF00FFu;
++    return (int)__byte_perm(wlo, whi, 0x7531);   // high byte of each lane = the digit
++}
++
++static __device__ __forceinline__ int ptq1_0_load_i32(const uint8_t * p) {   // p is 4-byte aligned
++    return *(const int *) p;
++}
++
++template <typename scalar_t, int nvec>
++static __global__ void mul_mat_vec_ptq1_0_q8_1(const void * __restrict__ vx, const void * __restrict__ vy,
++                                               scalar_t * __restrict__ dst, const int ncols, const int nrows,
++                                               const int vec0) {
++    const int row = blockIdx.x * PTQ1_0_MMV_WARPS + threadIdx.y;
++    if (row >= nrows) return;
++    const int lane = threadIdx.x;
++    const int nblk = ncols / QK_PTQ1_0;
++    const int y_stride = (ncols + 512 - 1) / 512 * 512 / QK8_1;   // block_q8_1 per activation row
++    const block_ptq1_0 * wrow = (const block_ptq1_0 *) vx + (int64_t) row * nblk;
++    const block_q8_1 * y = (const block_q8_1 *) vy + (int64_t) vec0 * y_stride;
++
++    float acc[nvec];
++#pragma unroll
++    for (int v = 0; v < nvec; ++v) acc[v] = 0.0f;
++
++    for (int kb = lane; kb < nblk; kb += 32) {
++        const uint8_t * wb = (const uint8_t *) (wrow + kb);   // 28-byte blocks keep 4-byte alignment
++        const float dw = __half2float(*(const half *) (wb + 26));
++        // decoded signed weights {-1,0,1} as packed int8x4: A[n][g] (values 16n+4g..+3), B[n][h] (80+8n+4h..+3)
++        int A[5][4], B[5][2];
++#pragma unroll
++        for (int g = 0; g < 4; ++g) {
++            const uint32_t p = (uint32_t) ptq1_0_load_i32(wb + 4 * g);
++            uint32_t lo = __byte_perm(p, 0, 0x4140), hi = __byte_perm(p, 0, 0x4342);
++#pragma unroll
++            for (int n = 0; n < 5; ++n) A[n][g] = __vsub4(ptq1_0_digits4(lo, hi), 0x01010101);
++        }
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const uint32_t p = (uint32_t) ptq1_0_load_i32(wb + 16 + 4 * h);
++            uint32_t lo = __byte_perm(p, 0, 0x4140), hi = __byte_perm(p, 0, 0x4342);
++#pragma unroll
++            for (int n = 0; n < 5; ++n) B[n][h] = __vsub4(ptq1_0_digits4(lo, hi), 0x01010101);
++        }
++        int C[8];   // values 120..127: value 120 + 2n + h = digit n of qh[h]
++        {
++            uint32_t r0 = wb[24], r1 = wb[25];
++#pragma unroll
++            for (int n = 0; n < 4; ++n) { C[2 * n] = ptq1_0_digit(r0) - 1; C[2 * n + 1] = ptq1_0_digit(r1) - 1; }
++        }
++
++#pragma unroll
++        for (int v = 0; v < nvec; ++v) {
++            const block_q8_1 * yb = y + (int64_t) v * y_stride + 4 * kb;
++            int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
++            // q8 block 0: A[0], A[1]; block 1: A[2], A[3]; block 2: A[4], B[0], B[1]; block 3: B[2..4], C
++#pragma unroll
++            for (int g = 0; g < 4; ++g) {
++                s0 = __dp4a(A[0][g], ptq1_0_load_i32((const uint8_t *) yb[0].qs + 4 * g), s0);
++                s0 = __dp4a(A[1][g], ptq1_0_load_i32((const uint8_t *) yb[0].qs + 16 + 4 * g), s0);
++                s1 = __dp4a(A[2][g], ptq1_0_load_i32((const uint8_t *) yb[1].qs + 4 * g), s1);
++                s1 = __dp4a(A[3][g], ptq1_0_load_i32((const uint8_t *) yb[1].qs + 16 + 4 * g), s1);
++                s2 = __dp4a(A[4][g], ptq1_0_load_i32((const uint8_t *) yb[2].qs + 4 * g), s2);
++            }
++#pragma unroll
++            for (int h = 0; h < 2; ++h) {
++                s2 = __dp4a(B[0][h], ptq1_0_load_i32((const uint8_t *) yb[2].qs + 16 + 4 * h), s2);  // 80..87
++                s2 = __dp4a(B[1][h], ptq1_0_load_i32((const uint8_t *) yb[2].qs + 24 + 4 * h), s2);  // 88..95
++                s3 = __dp4a(B[2][h], ptq1_0_load_i32((const uint8_t *) yb[3].qs + 0 + 4 * h), s3);   // 96..103
++                s3 = __dp4a(B[3][h], ptq1_0_load_i32((const uint8_t *) yb[3].qs + 8 + 4 * h), s3);   // 104..111
++                s3 = __dp4a(B[4][h], ptq1_0_load_i32((const uint8_t *) yb[3].qs + 16 + 4 * h), s3);  // 112..119
++            }
++#pragma unroll
++            for (int e = 0; e < 8; ++e) s3 += C[e] * (int) yb[3].qs[24 + e];                         // 120..127
++            const float d0 = __low2float(yb[0].ds), d1 = __low2float(yb[1].ds);
++            const float d2 = __low2float(yb[2].ds), d3 = __low2float(yb[3].ds);
++            acc[v] += dw * (d0 * (float) s0 + d1 * (float) s1 + d2 * (float) s2 + d3 * (float) s3);
++        }
++    }
++
++#pragma unroll
++    for (int v = 0; v < nvec; ++v) {
++        float t = acc[v];
++#pragma unroll
++        for (int mask = 16; mask > 0; mask >>= 1) t += __shfl_xor_sync(0xffffffffu, t, mask);
++        if (lane == 0) dst[(int64_t) (vec0 + v) * nrows + row] = (scalar_t) t;
++    }
++}
++
++template <typename scalar_t>
++static void mul_mat_vec_ptq1_0_q8_1_cuda(const void * vx, const void * vy, scalar_t * dst, const int ncols,
++                                         const int nrows, const int nvecs, cudaStream_t stream) {
++    const dim3 grid((nrows + PTQ1_0_MMV_WARPS - 1) / PTQ1_0_MMV_WARPS, 1, 1);
++    const dim3 block(32, PTQ1_0_MMV_WARPS, 1);
++    for (int v0 = 0; v0 < nvecs; v0 += PTQ1_0_MMV_MAX_VECS) {
++        const int n = nvecs - v0 < PTQ1_0_MMV_MAX_VECS ? nvecs - v0 : PTQ1_0_MMV_MAX_VECS;
++        switch (n) {
++#define PTQ1_0_CASE(N) case N: mul_mat_vec_ptq1_0_q8_1<scalar_t, N><<<grid, block, 0, stream>>>(vx, vy, dst, ncols, nrows, v0); break;
++            PTQ1_0_CASE(1) PTQ1_0_CASE(2) PTQ1_0_CASE(3) PTQ1_0_CASE(4)
++            PTQ1_0_CASE(5) PTQ1_0_CASE(6) PTQ1_0_CASE(7) PTQ1_0_CASE(8)
++#undef PTQ1_0_CASE
++        }
++    }
++}
+
+--- tetnic-prod-1gpu-plugin-bonsai1/vllm_gguf_plugin/loader.py    2026-11-29 23:38:25.000000000 +0800
++++ tetnic-prod-1gpu-plugin-bonsai2/vllm_gguf_plugin/loader.py    2026-11-30 00:25:40.000000000 +0800
+@@ -241,6 +241,13 @@ class GGUFModelLoader(BaseModelLoader):
+             plan.linear_layouts,
+             prefix=prefix,
+         )
++        # tetnic: PrismML Hadamard folding (Ternary-Bonsai). Keep the target's table if a draft maps nothing.
++        from .prism_hadamard import read_prism_hadamard
++
++        _ph = read_prism_hadamard(list(plan.files.all_files), plan.name_map, prefix)
++        if _ph is not None:
++            vllm_config.quant_config.prism_hadamard = _ph
++            logger.info("prism.hadamard: folded %s ... latent %s", sorted(_ph.folded)[:3], sorted(_ph.latent))
+ 
+         target_device = torch.device(device_config.device)
+         with set_default_torch_dtype(model_config.dtype):
+
+--- tetnic-prod-1gpu-plugin-bonsai1/vllm_gguf_plugin/ops.py    2026-11-29 23:38:25.000000000 +0800
++++ tetnic-prod-1gpu-plugin-bonsai2/vllm_gguf_plugin/ops.py    2026-11-30 00:25:40.000000000 +0800
+@@ -91,6 +91,9 @@ _CUDA_GEMM_QUANT_TYPES = frozenset(
+ 
+ 
+ def _cuda_kernel_available(op_name: str, quant_type: int | None = None) -> bool:
++    # tetnic: PTQ1_0 has dequant + GEMV kernels (see _CUDA_DEQUANT_EXTRA_TYPES)
++    if quant_type is not None and int(quant_type) == 143 and op_name in ("ggml_dequantize", "ggml_mul_mat_vec_a8"):
++        return _CUDA_ENABLED and hasattr(getattr(torch.ops, "_C_gguf", None), op_name)
+     if not _CUDA_ENABLED:
+         return False
+     namespace = getattr(torch.ops, "_C_gguf", None)
+@@ -101,8 +104,8 @@ def _cuda_kernel_available(op_name: str, quant_type: int | None = None) -> bool:
+     return int(quant_type) in _CUDA_GEMV_QUANT_TYPES
+ 
+ 
+-# tetnic 2026-11-29: types with a CUDA dequantiser but no GEMV/GEMM kernel in _C_gguf (yet).
+-# 143 = PTQ1_0 (PrismML ternary, Ternary-Bonsai), csrc/gguf/ptq1_0.cuh.
++# tetnic 2026-11-29: extra CUDA types in _C_gguf. 143 = PTQ1_0 (PrismML ternary, Ternary-Bonsai),
++# csrc/gguf/ptq1_0.cuh: dequantiser + ternary GEMV (no MMQ kernel; larger batches use dequant + GEMM).
+ _CUDA_DEQUANT_EXTRA_TYPES = frozenset({143})
+ 
+ 
+
+--- /dev/null
++++ tetnic-prod-1gpu-plugin-bonsai2/vllm_gguf_plugin/prism_hadamard.py    2026-11-30 00:25:40.000000000 +0800
+@@ -0,0 +1,164 @@
++"""PrismML Hadamard weight folding (GGUF ``prism.hadamard.*``), used by Ternary-Bonsai.
++
++The file stores most linear weights in a rotated input basis: for a folded weight W' = W (H S)^T, where S = diag(s)
++is an explicit +-1 sign vector (one per input width) and H is a block-diagonal normalised Sylvester-Walsh-Hadamard
++matrix (block 1024 along the input dimension). The runtime therefore feeds the matmul x' = H (s * x). Rotated
++("latent") embedding tables store rotated rows z; the lookup is restored with h = s * (H z).
++Reference semantics: PrismML-Eng/llama.cpp (MIT) src/llama-graph.cpp build_hadamard_input / build_embd_rows.
++
++GDN output projection (ssm_out): Prism permutes llama.cpp's tiled value-head order [hd, nk, rep] to grouped
++[hd, rep, nk] before rotating (prism.hadamard.gdn_v_grouped). vLLM's GDN output is already in grouped (HF) order,
++so a folded out_proj reads H (s * x) on vLLM's activations directly, and the plugin's usual tiled-order activation
++permutation for out_proj is NOT applied to a folded out_proj.
++
++The H and s tensors are built once at load time and attached to each layer, so the forward is plain tensor ops
++(CUDA-graph and torch.compile friendly). tetnic-vllm, Claude 2026-11-29.
++"""
++from __future__ import annotations
++
++import logging
++from dataclasses import dataclass, field
++from typing import Iterable, Mapping
++
++import torch
++
++logger = logging.getLogger(__name__)
++
++_TRANSFORM = "normalized-sylvester-walsh-hadamard"
++
++
++def prism_forward(x: torch.Tensor, h: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
++    """x' = H (s * x) along the last dim (the input of a folded weight). H is symmetric."""
++    shp = x.shape
++    return ((x * s).reshape(-1, h.shape[0]) @ h).reshape(shp)
++
++
++def prism_inverse(z: torch.Tensor, h: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
++    """h = s * (H z) along the last dim (a row of a latent embedding table)."""
++    shp = z.shape
++    return (z.reshape(-1, h.shape[0]) @ h).reshape(shp) * s
++
++
++@dataclass
++class PrismHadamard:
++    block: int
++    signs: dict[int, torch.Tensor]                 # input width -> +-1 (float32, CPU)
++    folded: set[str] = field(default_factory=set)  # vLLM module names (no ".weight")
++    latent: set[str] = field(default_factory=set)  # embedding tables stored rotated
++    gdn_v_grouped: bool = False
++    _cache: dict = field(default_factory=dict)
++
++    def tensors(self, width: int, device, dtype) -> tuple[torch.Tensor, torch.Tensor]:
++        """(H, s) for an input width: H = normalised Sylvester-Hadamard [block, block], s = +-1 [width]."""
++        key = (width, str(device), dtype)
++        t = self._cache.get(key)
++        if t is None:
++            hkey = ("H", str(device), dtype)
++            h = self._cache.get(hkey)
++            if h is None:
++                m = torch.ones(1, 1, dtype=torch.float64)
++                while m.shape[0] < self.block:            # Sylvester: H_2n = [[H, H], [H, -H]]
++                    m = torch.cat([torch.cat([m, m], 1), torch.cat([m, -m], 1)], 0)
++                h = (m / float(self.block) ** 0.5).to(device=device, dtype=dtype).contiguous()
++                self._cache[hkey] = h
++            if width not in self.signs:
++                raise ValueError(f"prism.hadamard: no sign vector for input width {width} (have {sorted(self.signs)})")
++            t = (h, self.signs[width].to(device=device, dtype=dtype).contiguous())
++            self._cache[key] = t
++        return t
++
++    def _shards(self, prefix: str, packed: Mapping[str, list[str]]) -> list[str]:
++        proj = prefix.split(".")[-1]
++        if proj not in packed:
++            return [prefix]
++        base = prefix.rsplit(".", 1)[0]
++        return [f"{base}.{p}" for p in packed[proj]]
++
++    def folded_for(self, prefix: str, packed: Mapping[str, list[str]]) -> bool:
++        """True if the (possibly merged) vLLM module at ``prefix`` reads folded weights. All shards of a merged
++        module share one input, so they must agree."""
++        names = self._shards(prefix, packed)
++        flags = {n in self.folded for n in names}
++        if len(flags) != 1:
++            raise ValueError(f"prism.hadamard: shards of {prefix} disagree on folding: "
++                             f"{[(n, n in self.folded) for n in names]}")
++        return flags.pop()
++
++
++def _scalar(f):
++    return f.parts[f.data[0]][0]
++
++
++def _field_str(f) -> str:
++    return str(bytes(f.parts[f.data[0]]), "utf8")
++
++
++def _field_strs(f) -> list[str]:
++    return [str(bytes(f.parts[i]), "utf8") for i in f.data]
++
++
++def _field_ints(f) -> list[int]:
++    return [int(f.parts[i][0]) for i in f.data]
++
++
++def read_prism_hadamard(gguf_files: Iterable[str], name_map: Mapping[str, str],
++                        prefix: str = "") -> PrismHadamard | None:
++    """Parse prism.hadamard from the first GGUF that has it and map its tensor names to vLLM module names.
++    Names this name_map does not cover (e.g. a draft adapter loading only the MTP block) are skipped; returns None
++    when nothing maps."""
++    import gguf  # noqa: PLC0415
++
++    for path in gguf_files:
++        r = gguf.GGUFReader(path)
++        f = r.fields
++        if "prism.hadamard.version" not in f:
++            continue
++        ver = int(_scalar(f["prism.hadamard.version"]))
++        transform = _field_str(f["prism.hadamard.transform"])
++        axis = _field_str(f["prism.hadamard.axis"])
++        mode = _field_str(f["prism.hadamard.sign_mode"])
++        if ver != 1 or transform != _TRANSFORM or axis != "input-last-dimension" or mode != "explicit":
++            raise ValueError(f"unsupported prism.hadamard: version={ver} transform={transform} axis={axis} "
++                             f"sign_mode={mode}")
++        if "prism.hadamard.tied_output" in f:
++            raise ValueError("prism.hadamard.tied_output is not supported yet")
++        block = int(_scalar(f["prism.hadamard.block_size"]))
++        widths = _field_ints(f["prism.hadamard.sign_widths"])
++        values = _field_ints(f["prism.hadamard.sign_values"])
++        if sum(widths) != len(values) or any(v not in (-1, 1) for v in values):
++            raise ValueError("prism.hadamard: sign_widths/sign_values are inconsistent")
++        signs, off = {}, 0
++        for w in widths:
++            if w % block:
++                raise ValueError(f"prism.hadamard: width {w} is not a multiple of block {block}")
++            signs[w] = torch.tensor(values[off:off + w], dtype=torch.float32)
++            off += w
++        gdn = bool(_scalar(f["prism.hadamard.gdn_v_grouped"])) if "prism.hadamard.gdn_v_grouped" in f else False
++
++        def to_module(gname: str) -> str | None:
++            m = name_map.get(gname)
++            if m is None:
++                return None
++            m = m.removesuffix(".weight").removesuffix(".qweight")
++            return f"{prefix}.{m}" if prefix else m
++
++        folded, latent, missing = set(), set(), 0
++        for g in _field_strs(f["prism.hadamard.weight_names"]):
++            m = to_module(g)
++            if m:
++                folded.add(m)
++            else:
++                missing += 1
++        if "prism.hadamard.inverse_weight_names" in f:
++            for g in _field_strs(f["prism.hadamard.inverse_weight_names"]):
++                m = to_module(g)
++                if m:
++                    latent.add(m)
++                else:
++                    missing += 1
++        if not folded and not latent:
++            return None
++        logger.info("prism.hadamard v%d: block %d, widths %s, %d folded modules, %d latent tables, %d unmapped, "
++                    "gdn_v_grouped=%s", ver, block, widths, len(folded), len(latent), missing, gdn)
++        return PrismHadamard(block=block, signs=signs, folded=folded, latent=latent, gdn_v_grouped=gdn)
++    return None
+
+--- tetnic-prod-1gpu-plugin-bonsai1/vllm_gguf_plugin/quantization/config.py    2026-11-29 23:38:25.000000000 +0800
++++ tetnic-prod-1gpu-plugin-bonsai2/vllm_gguf_plugin/quantization/config.py    2026-11-30 00:25:40.000000000 +0800
+@@ -36,6 +36,8 @@ class GGUFConfig(QuantizationConfig):
+         super().__init__()
+         self.unquantized_modules = unquantized_modules or []
+         self.linear_layouts: dict[str, GGUFLinearLayout] = {}
++        # tetnic: PrismML Hadamard folding of the loaded GGUF (prism_hadamard.PrismHadamard) or None
++        self.prism_hadamard = None
+ 
+     def __repr__(self) -> str:
+         return "GGUFConfig()"
+@@ -82,15 +84,29 @@ class GGUFConfig(QuantizationConfig):
+                 return UnquantizedLinearMethod()
+             if "linear_attn.out_proj" in prefix:
+                 print("TRACE out_proj prefix=%r layout=%s keys0=%s" % (prefix, self.linear_layouts.get(prefix) is not None, list(self.linear_layouts)[:1]), flush=True)
++            layout = self.linear_layouts.get(prefix)
++            prism = None
++            ph = self.prism_hadamard
++            if ph is not None and ph.folded_for(prefix, self.packed_modules_mapping):
++                prism = ph
++                if "linear_attn.out_proj" in prefix:
++                    # folded GDN out_proj reads H (s * x) on vLLM's grouped value-head order (see prism_hadamard.py)
++                    layout = None
+             return GGUFLinearMethod(
+                 self,
+-                layout=self.linear_layouts.get(prefix),
++                layout=layout,
++                prism=prism,
+             )
+         if isinstance(layer, VocabParallelEmbedding):
+             if is_layer_skipped_gguf(
+                 prefix, self.unquantized_modules, self.packed_modules_mapping
+             ):
+                 return UnquantizedEmbeddingMethod()
++            ph = self.prism_hadamard
++            if ph is not None and prefix in ph.latent:
++                return GGUFEmbeddingMethod(self, prism_inverse=ph)
++            if ph is not None and prefix in ph.folded:
++                return GGUFEmbeddingMethod(self, prism=ph)   # LM head: rotate its input
+             return GGUFEmbeddingMethod(self)
+         if isinstance(layer, RoutedExperts):
+             return GGUFMoEMethod(self, layer.moe_config)
+
+--- tetnic-prod-1gpu-plugin-bonsai1/vllm_gguf_plugin/quantization/linear.py    2026-11-29 23:38:25.000000000 +0800
++++ tetnic-prod-1gpu-plugin-bonsai2/vllm_gguf_plugin/quantization/linear.py    2026-11-30 00:25:40.000000000 +0800
+@@ -88,10 +88,17 @@ def _dequant_matmul(
+     return y
+ 
+ 
++_PTQ1_0_MMVQ_MAX = int(os.environ.get("TETNIC_PTQ1_0_MMVQ_MAX", "8"))
++
++
+ def _fused_mul_mat_gguf(
+     x: torch.Tensor, qweight: torch.Tensor, qweight_type: int
+ ) -> torch.Tensor:
+-    if qweight_type in IMATRIX_QUANT_TYPES:
++    if qweight_type == 143:
++        # tetnic: the PTQ1_0 GEMV decodes each weight block once for up to 8 vectors per pass;
++        # above this many rows the dequant + GEMM path takes over. Knob, default 8.
++        mmvq_safe = _PTQ1_0_MMVQ_MAX
++    elif qweight_type in IMATRIX_QUANT_TYPES:
+         mmvq_safe = 8 if qweight.shape[0] > 5120 else 16
+     else:
+         mmvq_safe = 2 if qweight.shape[0] > 5120 else 6
+@@ -182,9 +189,16 @@ class GGUFLinearMethod(LinearMethodBase):
+         self,
+         quant_config,
+         layout: GGUFLinearLayout | None = None,
++        prism=None,
++        prism_inverse=None,
+     ) -> None:
+         self.quant_config = quant_config
+         self.layout = layout
++        # tetnic: PrismML Hadamard folding (prism_hadamard.py). ``prism``: this layer's weight is folded, its input
++        # is rotated x' = H (s * x) before the matmul. ``prism_inverse``: a latent embedding table, lookups are
++        # restored h = s * (H z). The (H, s) tensors are attached to the layer at load time.
++        self.prism = prism
++        self.prism_inverse = prism_inverse
+ 
+     def create_weights(
+         self,
+@@ -255,8 +269,20 @@ class GGUFLinearMethod(LinearMethodBase):
+     #: materialising those would cost memory without saving any work.
+     _MATERIALISE_AT_LOAD = True
+ 
++    def _attach_prism(self, layer: torch.nn.Module) -> None:
++        ph = self.prism or self.prism_inverse
++        if ph is None:
++            return
++        width = int(getattr(layer, "input_size_per_partition", 0) or getattr(layer, "embedding_dim", 0))
++        device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
++        dtype = getattr(layer, "params_dtype", None) or torch.get_default_dtype()
++        if dtype not in (torch.float16, torch.bfloat16, torch.float32):
++            dtype = torch.float16
++        layer._prism_h, layer._prism_s = ph.tensors(width, device, dtype)
++
+     def process_weights_after_loading(self, layer: torch.nn.Module):
+         self._materialize_gguf_parameters(layer)
++        self._attach_prism(layer)
+         qweight_type = layer.qweight_type.weight_type
+         if not (qweight_type in UNQUANTIZED_TYPES or qweight_type in DEQUANT_TYPES):
+             qweight_type = WeightType(qweight_type)
+@@ -556,6 +582,10 @@ class GGUFLinearMethod(LinearMethodBase):
+     ) -> torch.Tensor:
+         from . import fused_mul_mat_gguf as fused_mul_mat_gguf_op
+ 
++        if self.prism is not None:
++            from ..prism_hadamard import prism_forward
++
++            x = prism_forward(x, layer._prism_h.to(x.dtype), layer._prism_s.to(x.dtype))
+         if self.layout is not None:
+             x = self.layout.input_to_gguf(x)
+ 
+
+--- tetnic-prod-1gpu-plugin-bonsai1/vllm_gguf_plugin/quantization/utils.py    2026-11-29 23:38:25.000000000 +0800
++++ tetnic-prod-1gpu-plugin-bonsai2/vllm_gguf_plugin/quantization/utils.py    2026-11-30 00:25:40.000000000 +0800
+@@ -73,5 +73,5 @@ IMATRIX_QUANT_TYPES = {
+ # tetnic 2026-11-29: PrismML ternary (Ternary-Bonsai). Dequant kernel in csrc/gguf/ptq1_0.cuh.
+ TERNARY_QUANT_TYPES = {WeightType.PTQ1_0}
+ DEQUANT_TYPES = STANDARD_QUANT_TYPES | KQUANT_TYPES | IMATRIX_QUANT_TYPES | TERNARY_QUANT_TYPES
+-MMVQ_QUANT_TYPES = STANDARD_QUANT_TYPES | KQUANT_TYPES | IMATRIX_QUANT_TYPES
++MMVQ_QUANT_TYPES = STANDARD_QUANT_TYPES | KQUANT_TYPES | IMATRIX_QUANT_TYPES | TERNARY_QUANT_TYPES
+ MMQ_QUANT_TYPES = STANDARD_QUANT_TYPES | KQUANT_TYPES
+
+--- tetnic-prod-1gpu-plugin-bonsai1/vllm_gguf_plugin/quantization/vocal_embeds.py    2026-11-29 23:38:25.000000000 +0800
++++ tetnic-prod-1gpu-plugin-bonsai2/vllm_gguf_plugin/quantization/vocal_embeds.py    2026-11-30 00:25:40.000000000 +0800
+@@ -194,9 +194,15 @@ class GGUFEmbeddingMethod(GGUFLinearMethod):
+         qweight = layer.qweight
+         qweight_type = layer.qweight_type.weight_type
+         hidden_size = qweight.tensor_shape[1]
+-        return apply_gguf_embedding_op(
++        out = apply_gguf_embedding_op(
+             x, qweight, qweight_type, hidden_size, dtype=self.params_dtype
+         )
++        if self.prism_inverse is not None:
++            # tetnic: latent (Hadamard-rotated) embedding table: h = s * (H z)
++            from ..prism_hadamard import prism_inverse
++
++            out = prism_inverse(out, layer._prism_h.to(out.dtype), layer._prism_s.to(out.dtype))
++        return out
+ 
+     def apply(
+         self,

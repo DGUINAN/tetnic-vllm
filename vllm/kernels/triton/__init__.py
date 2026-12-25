@@ -2,6 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton kernel implementations."""
 
-from . import activation
+from . import activation, add_rms_norm_f32w
 
-__all__ = ["activation"]
+__all__ = ["activation", "add_rms_norm_f32w"]

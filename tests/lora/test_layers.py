@@ -1089,7 +1089,7 @@ def test_column_parallel_packed(
                 else QKVParallelLinearWithShardedLoRA(linear)
             )
 
-        @dataclass(slots=True)
+        @dataclass
         class FakeConfig:
             hidden_size = 4096
             num_key_value_heads = 32
