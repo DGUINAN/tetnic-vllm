@@ -13,7 +13,17 @@ Details, measurements and all settings are in **[TETNIC.md](TETNIC.md)**.
 
 This repository is the source code. Ready-made packages for the most common cards are coming, so that nobody has to compile.
 
-[What you need](#what-you-need) · [Build](#build) · [Run it alone](#run-it-alone) · [Run it with a tetnic](#run-it-with-a-tetnic) · [If something goes wrong](#if-something-goes-wrong) · [Our notes](#our-notes-come-as-memories) · [New models and hardware](#bring-new-models-and-hardware) · [Credits](#credits)
+[How we work](#how-we-work) · [What you need](#what-you-need) · [Build](#build) · [Run it alone](#run-it-alone) · [Run it with a tetnic](#run-it-with-a-tetnic) · [If something goes wrong](#if-something-goes-wrong) · [Our notes](#our-notes-come-as-memories) · [New models and hardware](#bring-new-models-and-hardware) · [Credits](#credits)
+
+## How we work
+
+**We reimplement from intent.** We follow several projects closely, above all [vLLM](https://github.com/vllm-project/vllm) and [1Cat-vLLM](https://github.com/1CatAI/1Cat-vLLM). When they have a good idea, we first ask what it is meant to achieve and why it was built that way. Then we write it so that it fits our engine. Sometimes we do take code over as it is. Either way we name where it came from, in [NOTICE](NOTICE) and in the folder itself.
+
+**The core moves to C++.** vLLM does much of its bookkeeping in Python: which conversation owns which memory page, what can be reused, who comes next. We rewrite these parts, step by step, in a C++ core. The Python version stays beside it as a reference: tests run both and compare the results.
+
+**That makes our merges complex.** When vLLM changes a part that is C++ here, taking over the lines is not enough. We have to understand the change and build its intent into our core. So a merge from vLLM takes us longer, and we can be some time behind. How we do it, step by step, is in [`cpp_recipes/`](cpp_recipes/HOW.md).
+
+If you send us a change, please tell us the intent as well: what should be better afterwards, and how can we see it? That helps us more than the code alone.
 
 ## What you need
 
