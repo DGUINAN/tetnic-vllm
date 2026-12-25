@@ -1,11 +1,134 @@
-# Prostetnic (tetnic)
+# tetnic-vllm
 
-**tetnic** is [vLLM](https://github.com/vllm-project/vllm) `main` with
-first-class **NVIDIA V100 (SM70)** support and a KV-cache core rewritten in
-C++. See **[TETNIC.md](TETNIC.md)** for what it adds, measured results and how
-to run it.
+**The engine that runs the AI models in [tetnic](https://github.com/DGUINAN/tetnic).** It is [vLLM](https://github.com/vllm-project/vllm) with our changes. You can use it with a tetnic, or alone, like vLLM.
 
-### Credits
+What we add:
+
+- **NVIDIA V100 support**, a card vLLM no longer covers
+- **Long conversations stay in the computer's memory**, so they don't have to be read again from the start
+- **A page and cache core in C++** for many conversations at the same time
+- **A door for tetnic**, so that a tetnic talks to the engine directly
+
+Details, measurements and all settings are in **[TETNIC.md](TETNIC.md)**.
+
+This repository is the source code. Ready-made packages for the most common cards are coming, so that nobody has to compile.
+
+[What you need](#what-you-need) · [Build](#build) · [Run it alone](#run-it-alone) · [Run it with a tetnic](#run-it-with-a-tetnic) · [If something goes wrong](#if-something-goes-wrong) · [Credits](#credits)
+
+## What you need
+
+| | |
+|---|---|
+| System | Linux. We test the build on Ubuntu 24.04 |
+| Graphics card | NVIDIA with its driver, version 580 or newer |
+| NVIDIA toolkit | [CUDA toolkit](https://developer.nvidia.com/cuda-downloads) 13.0 |
+| Tools | [uv](https://docs.astral.sh/uv/) and [Rust](https://rustup.rs) |
+| Packages | `git g++ cmake pkg-config libnuma-dev protobuf-compiler` |
+| Room | about 40 GB of disk, and about 3 GB of memory for each compile job |
+
+On Ubuntu:
+
+```bash
+sudo apt install git g++ cmake pkg-config libnuma-dev protobuf-compiler
+```
+
+**V100:** CUDA 13 no longer supports this card. It needs a CUDA 12 toolkit and a build for `7.0` alone, and it gets a package of its own.
+
+## Build
+
+```bash
+git clone https://github.com/DGUINAN/tetnic-vllm
+cd tetnic-vllm
+uv venv --python 3.13 && source .venv/bin/activate
+uv pip install -r requirements/build/cuda.txt nanobind
+uv pip install -r requirements/cuda.txt
+
+export CUDA_HOME=/usr/local/cuda PATH=/usr/local/cuda/bin:$PATH
+export VLLM_TARGET_DEVICE=cuda SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0+tetnic
+export TORCH_CUDA_ARCH_LIST=8.6    # your card: 7.5 = RTX 20, 8.6 = RTX 30, 8.9 = RTX 40, 12.0 = RTX 50
+export MAX_JOBS=5 NVCC_THREADS=2   # fewer jobs if your memory runs short
+
+uv pip install -e . --no-build-isolation --no-deps
+python csrc/kv_core/setup_kv_core.py build_ext --inplace
+```
+
+This takes an hour or more, because every kernel is compiled for your card.
+
+`uv pip install vllm` is something else: it gives you the original vLLM, without our changes.
+
+## Run it alone
+
+```bash
+vllm serve Qwen/Qwen3-0.6B --host 127.0.0.1 --port 8000
+```
+
+The first start downloads the model. Then ask it something:
+
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/json" \
+  -d '{"model": "Qwen/Qwen3-0.6B", "messages": [{"role": "user", "content": "Hello!"}]}'
+```
+
+This small model is only for trying it out. Take any model that vLLM supports and that fits on your card.
+
+`--host 127.0.0.1` matters: without it, everybody in your network can use the engine.
+
+## Run it with a tetnic
+
+This is the way we recommend. The engine and the tetnic run on the same computer, and the tetnic takes care of users, access keys, memories and the app on your phone.
+
+> The tetnic program is not out yet; the first download comes after our security review. These steps are for then.
+
+**1. Start the engine, with a door for the tetnic:**
+
+```bash
+export VLLM_TETNIC_IPC_PORT=8112
+vllm serve <your model> --host 127.0.0.1 --port 8000
+```
+
+The log says `tetnic IPC endpoint listening` when the door is open. It listens on this computer only.
+
+**2. Tell the tetnic where the door is.** In the folder of your tetnic, add this line to the file `.env`:
+
+```
+TETNIC_MODEL_DOOR=127.0.0.1:8112
+```
+
+**3. Restart the tetnic:**
+
+```bash
+./tetnic.sh up
+```
+
+Side by side it looks like this:
+
+```
+ your phone, browser, programs
+              |
+        tetnic (users, keys, memories)
+              |  127.0.0.1:8112
+        tetnic-vllm (the model, on your graphics card)
+```
+
+**Keep it safe:** let people in through the tetnic, never through the engine. Unless you set one up, the engine asks nobody for a key. So don't open its two ports, 8000 and 8112, to your network or the internet.
+
+## If something goes wrong
+
+| What you see | What helps |
+|---|---|
+| `cannot find the CUDA libraries` while building | The full CUDA toolkit is missing, or `CUDA_HOME` points to the wrong folder |
+| The build is killed, or the computer freezes | Not enough memory: set `MAX_JOBS` to 2 |
+| `no kernel image is available` | It was built for another card: check `TORCH_CUDA_ARCH_LIST` and build again |
+| `out of memory` when a model starts | Take a smaller model, or add `--max-model-len 8192` |
+| The tetnic doesn't show the model | Is the engine running, and is the number behind `TETNIC_MODEL_DOOR` the one in `VLLM_TETNIC_IPC_PORT`? |
+
+Something else? Please open an [issue](https://github.com/DGUINAN/tetnic-vllm/issues). For a security problem, use "Report a vulnerability" under Security instead.
+
+## Licence
+
+Apache 2.0, like vLLM. Parts from other projects keep their own licences, see [NOTICE](NOTICE).
+
+## Credits
 
 tetnic stands on the work of these projects; thank you.
 
@@ -26,6 +149,10 @@ tetnic stands on the work of these projects; thank you.
   and Claude Opus 5.5 (Anthropic) as co-authors.
 
 ---
+
+# The original vLLM README
+
+From here on, this is the page of the vLLM project.
 
 <!-- markdownlint-disable MD001 MD041 -->
 <p align="center">
@@ -92,32 +219,9 @@ Find the full list of supported models [here](https://docs.vllm.ai/en/latest/mod
 
 ## Getting Started
 
-This is tetnic-vllm, and it is built from source. (`uv pip install vllm` gives you the original vLLM, without our changes.)
+How to build and run **tetnic-vllm** is at the [top of this page](#what-you-need).
 
-You need Linux, an NVIDIA card with its driver, the [CUDA toolkit](https://developer.nvidia.com/cuda-downloads) 13.0, [uv](https://docs.astral.sh/uv/), [Rust](https://rustup.rs), and from your distribution: `git g++ cmake pkg-config libnuma-dev protobuf-compiler`. On Ubuntu 24.04 these are the right versions.
-
-```bash
-git clone https://github.com/DGUINAN/tetnic-vllm
-cd tetnic-vllm
-uv venv --python 3.13 && source .venv/bin/activate
-uv pip install -r requirements/build/cuda.txt nanobind
-uv pip install -r requirements/cuda.txt
-export CUDA_HOME=/usr/local/cuda PATH=/usr/local/cuda/bin:$PATH
-export VLLM_TARGET_DEVICE=cuda SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0+tetnic
-export TORCH_CUDA_ARCH_LIST=8.6    # your card: 7.5 = RTX 20, 8.6 = RTX 30, 8.9 = RTX 40, 12.0 = RTX 50
-export MAX_JOBS=5 NVCC_THREADS=2   # about 3 GB of memory for each job; use fewer if yours runs short
-uv pip install -e . --no-build-isolation --no-deps
-python csrc/kv_core/setup_kv_core.py build_ext --inplace
-vllm serve <a model from Hugging Face>
-```
-
-The build takes an hour or more, because every kernel is compiled for your card. Ready-made packages for the most common cards are coming, so that nobody has to compile.
-
-A V100 needs a CUDA 12 toolkit and a build for `7.0` alone, because CUDA 13 no longer supports that card. It gets a package of its own.
-
-What we add to vLLM is in [TETNIC.md](TETNIC.md).
-
-Visit our [documentation](https://docs.vllm.ai/en/latest/) to learn more.
+For everything the two have in common, the vLLM documentation applies:
 
 - [Installation](https://docs.vllm.ai/en/latest/getting_started/installation.html)
 - [Quickstart](https://docs.vllm.ai/en/latest/getting_started/quickstart.html)

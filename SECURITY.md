@@ -1,5 +1,9 @@
 # Security Policy
 
+> **tetnic-vllm:** a problem in what we added or changed, or you are not sure? Please report it to us:
+> [Report a vulnerability](https://github.com/DGUINAN/tetnic-vllm/security/advisories/new). We pass on what belongs to vLLM.
+> The text below is vLLM's own policy.
+
 ## Reporting security issues
 
 Please report security issues privately using [the vulnerability submission form](https://github.com/vllm-project/vllm/security/advisories/new).
