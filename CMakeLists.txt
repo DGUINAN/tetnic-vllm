@@ -1387,8 +1387,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
   list(REMOVE_DUPLICATES MUSE_SPARK_ROUTING_ARCHS)
   set_gencode_flags_for_srcs(
     SRCS "csrc/moe/muse_spark_routing.cu"
-    EXT VLLM_MOE_EXT
-  )
+    CUDA_ARCHS "${MUSE_SPARK_ROUTING_ARCHS}")
+  list(APPEND VLLM_MOE_EXT_SRC "csrc/moe/muse_spark_routing.cu")
 
   set(VLLM_MOE_WNA16_SRC
     "csrc/moe/moe_wna16.cu")
